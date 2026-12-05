@@ -526,13 +526,15 @@ const T = {
 const MIDNIGHT_FIX_VERSION = '1.9.5';
 // The version live on the App Store — a constant, never max(versions seen),
 // so one TestFlight phone cannot re-label the fleet. Move it at every release.
-const SHIPPED_VERSION = '2.2';
+const SHIPPED_VERSION = '2.3.1';
 
 // ── Fetch caps ────────────────────────────────────────────────────────────
-const FLEET_PAGE      = 1000;
-const FLEET_MAX_PAGES = 100;          // 100,000 rows
-const LOG_PAGE        = 1000;
-const LOG_MAX_PAGES   = 20;           // 20,000 anonymous funnel rows
+const FLEET_PAGE       = 1000;
+const FLEET_MAX_PAGES  = 100;          // 100,000 rows
+const LOG_PAGE         = 1000;
+const LOG_MAX_PAGES    = 20;           // 20,000 anonymous funnel rows
+const LOG_WINDOW_MS    = 30 * 24 * 60 * 60 * 1000; // app_logs retention
+const FLEET_OVERLAP_MS = 48 * 60 * 60 * 1000;      // refresh lookback under the newest ts kept = the warehouse sync's own overlap (late offline events)
 
 // ── Auth (pattern from the control panel — do not regress) ────────────────
 // Tokens live in memory only. Persisting them would widen who holds access.
@@ -632,34 +634,142 @@ async function supaFetch(table, params = '') {
   if (!res.ok) throw httpError(table, res.status);
   return res.json();
 }
-/// Offset pages over a live table: order by a TOTAL order and dedupe by id,
-/// so one INSERT between pages cannot double-count a person into a cohort.
-/// `capped` is PROVED with a probe one row past the cap, never inferred.
-async function pagedFetch(table, selectCols, orderCols, filter, pageSize, maxPages) {
-  const all = [], seen = new Set();
-  for (let p = 0; p < maxPages; p++) {
-    const rows = await supaFetch(table,
-      `select=${selectCols}&${filter}order=${orderCols}&limit=${pageSize}&offset=${p * pageSize}`);
-    rows.forEach(r => { if (!seen.has(r.id)) { seen.add(r.id); all.push(r); } });
-    if (rows.length < pageSize) return { rows: all, capped: false, cap: pageSize * maxPages };
+/// Newest `ts` kept from a successful fleet read. Null until the first full
+/// load lands. A later refresh reads only `ts >=` this minus FLEET_OVERLAP_MS.
+let fleetWatermark = null;
+
+/// PostgREST filter literal. Quote so ":" and "." stay one value, and encode
+/// so a "+" in a timestamptz is not read as a space.
+function pgVal(v) {
+  return encodeURIComponent('"' + String(v).replace(/"/g, '""') + '"');
+}
+/// Descending keyset on (timeCol, id), matching `order=timeCol.desc,id.desc`
+/// and the (timeCol DESC, id DESC) index. Rows strictly before the cursor.
+function keysetBefore(timeCol, timeVal, idVal) {
+  const t = pgVal(timeVal), id = pgVal(idVal);
+  return `or=(${timeCol}.lt.${t},and(${timeCol}.eq.${t},id.lt.${id}))`;
+}
+function orderTimeCol(orderCols) {
+  return String(orderCols).split(',')[0].split('.')[0].trim();
+}
+function pageQuery(selectCols, orderCols, filter, cursor, pageSize) {
+  const cursorQ = cursor ? `${keysetBefore(orderTimeCol(orderCols), cursor.ts, cursor.id)}&` : '';
+  return `select=${selectCols}&${filter}${cursorQ}order=${orderCols}&limit=${pageSize}`;
+}
+function isoBefore(iso, ms) {
+  const t = new Date(iso).getTime();
+  if (!Number.isFinite(t)) return iso;
+  return new Date(t - ms).toISOString();
+}
+function fleetSinceFilter(watermark) {
+  return `ts=gte.${pgVal(isoBefore(watermark, FLEET_OVERLAP_MS))}&`;
+}
+/// Empty on the first load — the reducers read the whole history (`{all:true}`,
+/// WAU/MAU, the first event). A day window here would drop those.
+function fleetReadFilter() {
+  return fleetWatermark && Array.isArray(D.fleet) ? fleetSinceFilter(fleetWatermark) : '';
+}
+function logSinceParam() {
+  return `created_at=gte.${pgVal(new Date(Date.now() - LOG_WINDOW_MS).toISOString())}&`;
+}
+function maxIso(rows, key) {
+  let best = null, bestT = -Infinity;
+  for (const r of rows || []) {
+    const v = r && r[key];
+    if (typeof v !== 'string' || !v) continue;
+    const t = new Date(v).getTime();
+    if (Number.isFinite(t) && t >= bestT) { bestT = t; best = v; }
   }
-  const probe = await supaFetch(table, `select=id&${filter}order=${orderCols}&limit=1&offset=${maxPages * pageSize}`);
-  return { rows: all, capped: probe.length > 0, cap: pageSize * maxPages };
+  return best;
+}
+function laterIso(a, b) {
+  if (!b) return a || null;
+  if (!a) return b;
+  const ta = new Date(a).getTime(), tb = new Date(b).getTime();
+  if (!Number.isFinite(tb)) return a;
+  if (!Number.isFinite(ta)) return b;
+  return tb >= ta ? b : a;
+}
+/// Incoming rows win, so a refreshed copy of the same id replaces the kept one.
+function mergeById(kept, incoming) {
+  const seen = new Set(), out = [];
+  for (const r of incoming || []) {
+    if (!r || r.id == null || seen.has(r.id)) continue;
+    seen.add(r.id); out.push(r);
+  }
+  for (const r of kept || []) {
+    if (!r || r.id == null || seen.has(r.id)) continue;
+    seen.add(r.id); out.push(r);
+  }
+  return out;
+}
+/// PostgREST flattens `payload->code` to a top-level `code`. Reducers read
+/// `r.payload.*`, so put the projected keys back. An object already named
+/// `payload` is left as it is.
+function nestPayload(row, keys) {
+  if (!row || typeof row !== 'object') return row;
+  const had = row.payload && typeof row.payload === 'object';
+  const payload = had ? row.payload : {};
+  for (const k of keys) {
+    if (Object.prototype.hasOwnProperty.call(row, k)) {
+      if (!had || payload[k] === undefined) payload[k] = row[k];
+      delete row[k];
+    }
+  }
+  row.payload = payload;
+  return row;
+}
+/// Keyset pages, newest first. Dedupe by id so a row on the overlap boundary
+/// cannot be counted twice. `capped` means the page budget filled with a full
+/// last page — there is no probe past the cap (that probe skipped every row
+/// up to the cap). A short page is the end of the table.
+async function pagedFetch(table, selectCols, orderCols, filter, pageSize, maxPages) {
+  const timeCol = orderTimeCol(orderCols);
+  const all = [], seen = new Set();
+  let cursor = null;
+  const cap = pageSize * maxPages;
+  for (let p = 0; p < maxPages; p++) {
+    const rows = await supaFetch(table, pageQuery(selectCols, orderCols, filter, cursor, pageSize));
+    rows.forEach(r => { if (r && !seen.has(r.id)) { seen.add(r.id); all.push(r); } });
+    if (rows.length < pageSize) return { rows: all, capped: false, cap };
+    const last = rows[rows.length - 1];
+    if (!last || last.id == null || last[timeCol] == null || (cursor && cursor.ts === last[timeCol] && cursor.id === last.id)) {
+      return { rows: all, capped: true, cap };
+    }
+    cursor = { ts: last[timeCol], id: last.id };
+  }
+  return { rows: all, capped: true, cap };
 }
 
 // Only the columns a tile reads. `os` and `device` feed "Who they are".
 const FLEET_COLS = 'id,ts,person_id,event,data,v,sid,tz,country,os,device,signed_in';
 
-const fetchFleet     = () => pagedFetch('fleet_events', FLEET_COLS, 'ts.desc,id.desc', '', FLEET_PAGE, FLEET_MAX_PAGES);
+async function fetchFleet() {
+  const filter = fleetReadFilter();
+  const page = await pagedFetch('fleet_events', FLEET_COLS, 'ts.desc,id.desc', filter, FLEET_PAGE, FLEET_MAX_PAGES);
+  if (!filter) return { rows: page.rows, capped: page.capped, cap: page.cap, watermark: maxIso(page.rows, 'ts') };
+  const rows = mergeById(D.fleet, page.rows);
+  return { rows, capped: !!(D.fleetCapped || page.capped), cap: page.cap, watermark: maxIso(rows, 'ts') };
+}
 const fetchExcluded  = () => supaFetch('fleet_excluded_persons', 'select=person_id,reason');
 const fetchDownloads = () => supaFetch('asc_downloads_daily',
   'select=date,download_type,source_type,territory,device,app_version,counts&order=date.desc&limit=50000');
 const fetchSyncRuns  = () => supaFetch('sync_runs',
   'select=feeder,started_at,finished_at,ok,rows_upserted,high_water,error&order=started_at.desc&limit=300');
-const fetchFunnelLogs = () => pagedFetch('app_logs', 'id,message,payload,created_at', 'created_at.desc,id.desc',
-  'level=eq.info&message=like.funnel:*&', LOG_PAGE, LOG_MAX_PAGES);
-const fetchWriteFailures = () => supaFetch('app_logs',
-  'select=message,payload,created_at&level=eq.error&message=like.*_failed:*&order=created_at.desc&limit=5000');
+/// `crossCheck` reads `payload.b` and `payload.iid` only. The arrow projection
+/// keeps the rest of the jsonb off the wire; `nestPayload` rebuilds `payload`.
+async function fetchFunnelLogs() {
+  const page = await pagedFetch('app_logs', 'id,message,created_at,payload->b,payload->iid', 'created_at.desc,id.desc',
+    `level=eq.info&message=like.funnel:*&${logSinceParam()}`, LOG_PAGE, LOG_MAX_PAGES);
+  page.rows.forEach(r => nestPayload(r, ['b', 'iid']));
+  return page;
+}
+async function fetchWriteFailures() {
+  const rows = await supaFetch('app_logs',
+    `select=message,created_at,payload->code,payload->v&level=eq.error&message=like.*_failed:*&${logSinceParam()}order=created_at.desc&limit=5000`);
+  rows.forEach(r => nestPayload(r, ['code', 'v']));
+  return rows;
+}
 // Roster: the count and the version only. Never a name, never an email.
 const fetchProfiles = () => supaFetch('profiles', 'select=apple_user_id,created_at,app_version&order=created_at.desc');
 // `*` on purpose (Oct 12 2026): `install_id` / `app_version` arrive with
@@ -709,7 +819,10 @@ async function fetchAll() {
       fetchStore().catch(note('store_snapshot')),
       fetchAiTier().catch(note('ai_admin_tier_history')),
     ]);
-    if (fleet)  { D.fleet = fleet.rows; D.fleetCapped = fleet.capped; D.fleetCap = fleet.cap; D.sourceErrors['fleet_events'] = null; }
+    if (fleet)  {
+      D.fleet = fleet.rows; D.fleetCapped = fleet.capped; D.fleetCap = fleet.cap; D.sourceErrors['fleet_events'] = null;
+      if (fleet.watermark) fleetWatermark = laterIso(fleetWatermark, fleet.watermark);
+    }
     if (excl)   D.excluded = excl;
     if (dls)    D.downloads = dls;
     if (runs)   D.syncRuns = runs;
@@ -1520,10 +1633,31 @@ function healthPage(idx, days) {
 /// page each reached (`onboarding_step page:<1–4>` fires on every page change,
 /// a swipe back included; the Welcome page is never logged, so no row = page 1)
 /// and whether they answered the Health sheet (any `healthkit_authorized`).
-const ONBOARDING_PAGES = ['Welcome', 'How your scores work', 'Your daily routine', 'Connect Apple Health', 'Two quick things'];
+///
+/// 2.3 (Nov 17 2026): onboarding went 5 → 4 steps, so a page NUMBER changed meaning
+/// (old Health = 3, new Health = 2). Every 2.3 row says its flow (`page:<n>|flow:4`,
+/// `onboarding_complete flow:4`); a row with no `flow:` token is the five-step flow. An
+/// install with no step row (left on Welcome) takes its flow from its app version
+/// (2.3+ = 4). Pages are labelled by flow, never merged by number.
+const ONBOARDING_FLOWS = {
+  5: ['Welcome', 'How your scores work', 'Your daily routine', 'Connect Apple Health', 'Two quick things'],
+  4: ['Welcome', 'Four scores', 'Connect Apple Health', 'Two quick things'],
+};
+const ONBOARDING_FLOW4_FROM_VERSION = '2.3';
+const ONBOARDING_PAGES = [4, 5].flatMap(flow => ONBOARDING_FLOWS[flow].map((name, page) => ({ flow, page, name })));
+function onboardingFlowOf(p) {
+  for (const r of p.rows || []) {
+    if (r.event !== 'onboarding_step' && r.event !== 'onboarding_complete') continue;
+    const f = tokenInt(r.data, 'flow');
+    if (f !== null && ONBOARDING_FLOWS[f]) return f;
+  }
+  const v = ((p.rows || []).find(r => r.v) || {}).v;
+  return v && semverCmp(v, ONBOARDING_FLOW4_FROM_VERSION) >= 0 ? 4 : 5;
+}
 function onboardingLeft(idx, days, today) {
   const set = new Set(days);
-  const pages = ONBOARDING_PAGES.map((name, i) => ({ page: i, label: `${i + 1} · ${name}`, people: [], answered: [] }));
+  const pages = ONBOARDING_PAGES.map(({ flow, page, name }) => ({ flow, page, label: `${flow}-step · ${page + 1} · ${name}`, people: [], answered: [] }));
+  const slot = (flow, page) => pages.findIndex(g => g.flow === flow && g.page === page);
   let installs = 0, finished = 0, laterFinished = 0;
   const noZone = [];
   for (const p of idx.cohorted) {
@@ -1534,10 +1668,12 @@ function onboardingLeft(idx, days, today) {
     installs++;
     if (fd.rows0.some(r => r.event === 'onboarding_complete')) { finished++; continue; }
     if (p.rows.some(r => r.event === 'onboarding_complete')) laterFinished++;
+    const flow = onboardingFlowOf(p);
     let furthest = 0;
-    for (const r of p.rows) if (r.event === 'onboarding_step') { const n = tokenInt(r.data, 'page'); if (n !== null && n < ONBOARDING_PAGES.length && n > furthest) furthest = n; }
-    pages[furthest].people.push(p);
-    if (p.rows.some(r => r.event === 'healthkit_authorized')) pages[furthest].answered.push(p);
+    for (const r of p.rows) if (r.event === 'onboarding_step') { const n = tokenInt(r.data, 'page'); if (n !== null && n < ONBOARDING_FLOWS[flow].length && n > furthest) furthest = n; }
+    const g = pages[slot(flow, furthest)];
+    g.people.push(p);
+    if (p.rows.some(r => r.event === 'healthkit_authorized')) g.answered.push(p);
   }
   const left = pages.reduce((a, g) => a + g.people.length, 0);
   return { installs, finished, left, laterFinished, noZone, pages: pages.map(g => ({ ...g, n: g.people.length, answeredRate: rate(g.answered.length, g.people.length) })) };
@@ -1789,6 +1925,31 @@ function campaignId(data) {
   return s.startsWith('c:') ? s.slice(2) : s;
 }
 /// Campaigns: people shown → people who tapped the button, per campaign id.
+/// First-week journey (2.3+, Nov 4 2026): morning notes sent → tapped by step, and the
+/// "Score feel right?" answers. Names are the app's own (`AnalyticsGates.journeyPayloads`).
+const JOURNEY_STEPS = [['day_one', 'Day 1 · First night in'], ['day_two', 'Day 2 · Today vs yesterday'],
+                       ['day_three', 'Day 3 · Your week so far'], ['day_seven', 'Day 7 · Week one']];
+const SCORE_MATCH_ROWS = [['yes', 'Yes'], ['no', 'Not really (no reason)'], ['no|why:better', 'Not really · feel better'],
+                          ['no|why:worse', 'Not really · feel worse'], ['no|why:unclear', 'Not really · unclear'],
+                          ['no|why:no_watch', 'Not really · no Watch']];
+function journey(idx, days) {
+  const set = new Set(days);
+  const sent = new Map(), tapped = new Map(), answers = new Map(), shown = new Set();
+  const add = (m, k, id) => { let x = m.get(k); if (!x) { x = new Set(); m.set(k, x); } x.add(id); };
+  for (const p of idx.list) for (const r of p.rows) {
+    if (!set.has(r.day)) continue;
+    if (r.event === 'journey_note') add(sent, tokens(r.data)['s'] || 'unrecognised', p.id);
+    else if (r.event === 'notif_tap' && notifKind(r.data) === 'morning') add(tapped, tokens(r.data)['s'] || 'unrecognised', p.id);
+    else if (r.event === 'score_match_shown') shown.add(p.id);
+    else if (r.event === 'score_match') add(answers, typeof r.data === 'string' ? r.data : 'unrecognised', p.id);
+  }
+  const steps = JOURNEY_STEPS.map(([k, label]) => {
+    const s = sent.get(k) || new Set(), t = tapped.get(k) || new Set();
+    return { key: k, label, sent: s.size, tapped: t.size, rate: rate(t.size, s.size), ids: new Set([...s, ...t]) };
+  });
+  const answered = SCORE_MATCH_ROWS.map(([k, label]) => ({ key: k, label, ids: answers.get(k) || new Set() }));
+  return { steps, answered, shown };
+}
 function campaigns(idx, days) {
   const set = new Set(days);
   const m = new Map();
@@ -1802,6 +1963,93 @@ function campaigns(idx, days) {
   return [...m.values()].map(x => ({ id: x.id, shown: x.shown.size, tapped: x.tapped.size, dismissed: x.dismissed.size,
     rate: rate(x.tapped.size, x.shown.size), ids: new Set([...x.shown, ...x.tapped, ...x.dismissed]) }))
     .sort((a, b) => b.shown - a.shown || a.id.localeCompare(b.id));
+}
+
+// ── 2.3 (Nov 17 2026, plan Task 23): the design train's new surfaces ──────
+/// Every event name and token here is the app's own (EventLogService.EventType,
+/// AnalyticsGates, FoodLogSource, OnboardingFlow — 2.3). `?selftest` holds the lists
+/// literally. People, not events; a person counts once per row in the range. A row
+/// with no people draws no bar — never a 0 dressed as a reading.
+const FIRST_READ_COUNTERS = [['nights', 'Nights counter'], ['workouts', 'Workouts counter'], ['steps', 'Steps counter']];
+const NOTIF_PREASK_ROWS = [['shown', 'Saw the card'], ['yes', 'Yes'], ['not_now', 'Not now']];
+const FOOD_SRC_ROWS = [['pick_hour', 'Food page · picks for this hour'], ['pick_sheet', 'Add sheet · picks for this hour'],
+                       ['quick', 'Quick kcal, typed'], ['shelf', 'Shelf or Recent'], ['search', 'Search'], ['repeat', 'Repeat a meal'], ['ai', 'From your AI']];
+const HEALTH_FOOD_CARD_ROWS = [['shown', 'Saw the card'], ['tapped', 'Bring it in'], ['dismissed', 'Closed it']];
+const HOME_WEEK_ROWS = [['capsules', 'Week capsules (2.3)'], ['shown', 'Week line chart (2.2 and older)'], ['absent', 'No week on Home']];
+const HOME_MOOD_ROWS = [['shown', 'Mood card asking'], ['left', 'Checked in, card left'], ['absent', 'Not Home’s to ask (past day or flag off)']];
+const LEARN_TAB_ROWS = [['scores', 'Your scores'], ['setup', 'Get more from Axon']];
+function inRange(idx, days, fn) {
+  const set = new Set(days);
+  for (const p of idx.list) for (const r of p.rows) if (set.has(r.day)) fn(p, r);
+}
+const addTo = (m, k, id) => { let x = m.get(k); if (!x) { x = new Set(); m.set(k, x); } x.add(id); };
+const rowsOf = (spec, m) => spec.map(([key, label]) => ({ key, label, ids: m.get(key) || new Set() }));
+/// First open on 2.3: the reading screen's live counters (presence only), the four-step
+/// flow finished or skipped (and from which page), and the notification pre-ask.
+function firstOpen23(idx, days) {
+  const counters = new Map(), saw = new Set(), finished = new Set(), skipped = new Map(), preask = new Map(), granted = new Set();
+  inRange(idx, days, (p, r) => {
+    if (r.event === 'first_read_counter_shown') {
+      saw.add(p.id);
+      for (const [k] of FIRST_READ_COUNTERS) if (tokenBool(r.data, k) === true) addTo(counters, k, p.id);
+    } else if (r.event === 'onboarding_complete' && tokenInt(r.data, 'flow') === 4) {
+      finished.add(p.id);
+      const s = tokenInt(r.data, 'skip');
+      if (s !== null) addTo(skipped, String(s), p.id);
+    } else if (r.event === 'notif_preask') addTo(preask, typeof r.data === 'string' ? r.data : '', p.id);
+    else if (r.event === 'notif_permission' && tokenBool(r.data, 'granted') === true) granted.add(p.id);
+  });
+  const yes = preask.get('yes') || new Set();
+  const allowedAfterYes = new Set([...yes].filter(id => granted.has(id)));
+  const skipRows = ONBOARDING_FLOWS[4].map((name, i) => ({ key: String(i), label: `Skipped from ${i + 1} · ${name}`, ids: skipped.get(String(i)) || new Set() }));
+  return { saw, counters: rowsOf(FIRST_READ_COUNTERS, counters), finished, skipRows,
+           preask: rowsOf(NOTIF_PREASK_ROWS, preask), allowedAfterYes };
+}
+/// Home and Learn on 2.3: what Home's week and mood card were doing (each person's LATEST
+/// home_sections reading in the range; mood counts only readings that carry the 2.3 token —
+/// an older build never sends it and is left out), the AI card's ×, and Learn's tabs.
+function home23(idx, days) {
+  const latest = new Map();
+  const learn = new Map(), closed = new Set();
+  inRange(idx, days, (p, r) => {
+    if (r.event === 'home_sections') { const l = latest.get(p.id); if (!l || r.ts > l.ts) latest.set(p.id, r); }
+    else if (r.event === 'learn_tab') addTo(learn, typeof r.data === 'string' ? r.data : '', p.id);
+    else if (r.event === 'home_ai_tapped' && tokens(r.data)['kind'] === 'close') closed.add(p.id);
+  });
+  const week = new Map(), mood = new Map();
+  for (const [id, r] of latest) {
+    const t = tokens(r.data);
+    if (t['week']) addTo(week, t['week'], id);
+    if (t['mood']) addTo(mood, t['mood'], id);
+  }
+  const reporting = latest.size, moodReporting = [...latest.values()].filter(r => !!tokens(r.data)['mood']).length;
+  return { reporting, moodReporting, week: rowsOf(HOME_WEEK_ROWS, week), mood: rowsOf(HOME_MOOD_ROWS, mood),
+           learn: rowsOf(LEARN_TAB_ROWS, learn), closed };
+}
+/// Food on 2.3: entries by where they came from (`src:`), and the one-time Apple Health
+/// food card. Entries are events (a person can log many); people are people.
+function food23(idx, days) {
+  const src = new Map(), entries = new Map(), card = new Map();
+  inRange(idx, days, (p, r) => {
+    if (r.event === 'food_entry_added') {
+      const s = tokens(r.data)['src'] || '';
+      addTo(src, s, p.id); entries.set(s, (entries.get(s) || 0) + 1);
+    } else if (r.event === 'health_food_card') addTo(card, typeof r.data === 'string' ? r.data : '', p.id);
+  });
+  return { src: rowsOf(FOOD_SRC_ROWS, src).map(x => ({ ...x, entries: entries.get(x.key) || 0 })),
+           card: rowsOf(HEALTH_FOOD_CARD_ROWS, card) };
+}
+/// One bar list for a group of `{ key, label, ids }` rows: only rows with people draw.
+function groupBars(tid, code, rows, color, empty, fmt) {
+  return barRows(rows.filter(x => x.ids.size).map(x => ({ name: x.label, count: x.ids.size, x })), color,
+    { tileId: tid, drill: r => code + '|' + r.x.key, empty, fmt: fmt || (r => `<b>${r.count}</b> people`) });
+}
+function groupTable(group, code, rows, extra) {
+  return rows.map(x => ({ group, item: x.label, people: x.ids.size, ...(extra ? extra(x) : {}), _drill: x.ids.size ? code + '|' + x.key : null }));
+}
+function groupDrill(cx, rows, key, what) {
+  const g = rows.find(x => x.key === key);
+  return peopleTable(g ? peopleBy(cx, g.ids) : [], `${what}${g ? g.label : key} · ${g ? g.ids.size : 0} people`);
 }
 
 // ── 2.1: Ask Axon, the AI connection, Calendar — adoption and use ─────────
@@ -1887,6 +2135,34 @@ function calendarUse(idx, days) {
   };
 }
 const peopleBy = (cx, ids) => cx.idx.list.filter(p => ids.has(p.id));
+
+// ── 2.3: Friends — invites → accepts → people with a friend ──────────────
+/// FriendsAnalytics.swift, verbatim. `friends_state` is the daily reading (adoption);
+/// a pair is never visible in metadata, so "has a friend" (latest reading one/few/many)
+/// is the honest stand-in for active pairs. `?selftest` holds the list literally.
+const FRIENDS_STEPS = ['sign_in', 'name', 'ready'];
+const FRIENDS_COUNTS = ['none', 'one', 'few', 'many'];
+const payloadWord = (data, key) => { const k = tokens(data)[key]; return typeof k === 'string' && /^[a-z_]{1,24}$/.test(k) ? k : 'unrecognised'; };
+const friendsReading = p => {
+  const r = latestRow(p, 'friends_state'); if (!r) return null;
+  const step = payloadWord(r.data, 'step'), friends = payloadWord(r.data, 'friends');
+  return FRIENDS_STEPS.includes(step) && FRIENDS_COUNTS.includes(friends) ? { step, friends, sharing: payloadWord(r.data, 'sharing') } : null;
+};
+function friendsUse(idx, days) {
+  const known = activeList(idx, days).filter(p => friendsReading(p) !== null);
+  const steps = Object.fromEntries(FRIENDS_STEPS.map(s => [s, idsOf(known.filter(p => friendsReading(p).step === s))]));
+  const withFriend = known.filter(p => friendsReading(p).friends !== 'none');
+  const inv = eventGroups(idx, days, 'friends_invite_created', d => payloadWord(d, 'src'));
+  const acc = eventGroups(idx, days, 'friends_invite_accepted', d => payloadWord(d, 'src'));
+  const sum = gs => gs.reduce((n, g) => n + g.runs, 0);
+  return {
+    known: known.length, steps, has: rate(withFriend.length, known.length), hasIds: idsOf(withFriend),
+    // Two counts, never a ratio: an accept in range can belong to an invite made before it.
+    inv, acc, invites: sum(inv), accepts: sum(acc),
+    race: eventGroups(idx, days, 'friends_challenge_viewed', d => payloadWord(d, 'state')),
+    errors: eventGroups(idx, days, 'friends_error', d => payloadWord(d, 'step') + '/' + payloadWord(d, 'kind')),
+  };
+}
 
 // ══ 5. FEEDBACK ═══════════════════════════════════════════════════════════
 function diagVersion(diag) {
@@ -2921,7 +3197,7 @@ const TILES = [
       const fin = rate(o.finished, o.installs);
       return `<div class="kpis">${kpi('Installs', fmtInt(o.installs), cx.label)}${kpi('Finished on day one', rateVal(fin, true), rateSub(fin, 'installs'))}${kpi('Did not finish that day', fmtInt(o.left), o.laterFinished ? `${o.laterFinished} finished on a later day` : 'installs', null, true)}</div>`
         + (o.left
-          ? barRows(o.pages.map(g => ({ name: g.label, count: g.n, key: String(g.page), answered: g.answered.length })), SERIES[2],
+          ? barRows(o.pages.map((g, i) => ({ name: g.label, count: g.n, key: String(i), answered: g.answered.length })), SERIES[2],
               { tileId: this.id, drill: r => (r.count ? 'page|' + r.key : null), fmt: r => `<b>${escHtml(fmtInt(r.count))}</b>${r.count ? ` · answered the Health sheet ${escHtml(fmtInt(r.answered))}` : ''}` })
           : emptyHtml('Every install in this range finished onboarding on its first local day.'))
         + `<div class="gap-note">Furthest page, because a swipe back logs the earlier page again. The Welcome page is never logged. Where a leaver’s Watch stands is unknown: watch_state fires only after onboarding.${o.noZone.length ? ` ${o.noZone.length} left out: no readable zone.` : ''}</div>`;
@@ -2929,7 +3205,7 @@ const TILES = [
     table(cx) {
       const o = onboardingLeft(cx.idx, cx.days, cx.today);
       return { cols: [{ key: 'label', label: 'Furthest page' }, { key: 'n', label: 'Installs', num: true }, { key: 'answered', label: 'Answered the Health sheet', num: true }],
-               rows: o.pages.map(g => ({ label: g.label, n: g.n, answered: g.answered.length, _drill: g.n ? 'page|' + g.page : null })) };
+               rows: o.pages.map((g, i) => ({ label: g.label, n: g.n, answered: g.answered.length, _drill: g.n ? 'page|' + i : null })) };
     },
     drill(key, cx) {
       const [, v] = splitKey(key);
@@ -2966,6 +3242,49 @@ const TILES = [
     },
   },
 
+  {
+    id: 'new.firstopen23', section: 'new', title: 'First open on 2.3 — counters, Skip, the notification card',
+    def: 'first_read_counter_shown (which counters showed), onboarding_complete flow:4 (finished; skip:<n> = by Skip), notif_preask shown → yes / not now. People. 2.3+.',
+    natural: { days: 30 }, filters: BOTH,
+    view(cx) {
+      const u = needIdx(cx); if (u) return u;
+      const f = firstOpen23(cx.idx, cx.days), tid = this.id;
+      const skippedN = f.skipRows.reduce((n, x) => n + x.ids.size, 0);
+      const shown = (f.preask.find(x => x.key === 'shown') || { ids: new Set() }).ids;
+      const yes = (f.preask.find(x => x.key === 'yes') || { ids: new Set() }).ids;
+      const yesRate = rate(yes.size, shown.size);
+      return `<div class="kpis"><div${drillAttr(tid, f.finished.size ? 'fin|all' : null, 'People who finished the four-step onboarding in this range')}>${kpi('Finished the 4-step flow', fmtInt(f.finished.size), `${skippedN} of them by Skip`)}</div>`
+        + `<div${drillAttr(tid, yes.size ? 'pre|yes' : null, 'People who said Yes on the notification card')}>${kpi('Said Yes to the card', rateVal(yesRate, true), rateSub(yesRate, 'shown'))}</div></div>`
+        + `<div class="mini-h">The reading screen: counters on screen (${f.saw.size} people)</div>`
+        + groupBars(tid, 'cnt', f.counters, SERIES[0], 'No reading screen showed a counter in this range.')
+        + `<div class="mini-h">Finished by Skip, from which page</div>`
+        + groupBars(tid, 'skip', f.skipRows, SERIES[2], 'Nobody finished by Skip in this range.')
+        + `<div class="mini-h">The notification card (feature.notifPreAsk)</div>`
+        + groupBars(tid, 'pre', f.preask, SERIES[3], 'The notification card was not shown in this range.')
+        + `<div class="gap-note">Allowed in the iOS dialog after a Yes: <span${drillAttr(tid, f.allowedAfterYes.size ? 'ok|all' : null, 'Said Yes, then notif_permission granted:true')}><b>${f.allowedAfterYes.size}</b> people</span>. A Skip ends onboarding before the Health page, so Health is asked later.</div>`;
+    },
+    table(cx) {
+      const f = firstOpen23(cx.idx, cx.days);
+      return { cols: [{ key: 'group', label: 'Group' }, { key: 'item', label: 'Item' }, { key: 'people', label: 'People', num: true }],
+               rows: [
+                 { group: 'Onboarding (4 steps)', item: 'finished', people: f.finished.size, _drill: f.finished.size ? 'fin|all' : null },
+                 ...groupTable('Onboarding (4 steps)', 'skip', f.skipRows),
+                 ...groupTable('Reading screen', 'cnt', f.counters),
+                 ...groupTable('Notification card', 'pre', f.preask),
+                 { group: 'Notification card', item: 'allowed in iOS after Yes', people: f.allowedAfterYes.size, _drill: f.allowedAfterYes.size ? 'ok|all' : null },
+               ] };
+    },
+    drill(key, cx) {
+      const [k, v] = splitKey(key);
+      const f = firstOpen23(cx.idx, cx.days);
+      if (k === 'fin') return peopleTable(peopleBy(cx, f.finished), `Finished the 4-step onboarding · ${f.finished.size} people`);
+      if (k === 'ok') return peopleTable(peopleBy(cx, f.allowedAfterYes), `Said Yes, then allowed in iOS · ${f.allowedAfterYes.size} people`);
+      if (k === 'cnt') return groupDrill(cx, f.counters, v, 'Saw the ');
+      if (k === 'skip') return groupDrill(cx, f.skipRows, v, '');
+      if (k === 'pre') return groupDrill(cx, f.preask, v, 'Notification card · ');
+      return peopleTable([], 'Nothing here');
+    },
+  },
   // ── 3. RETENTION ──────────────────────────────────────────────────────
   {
     id: 'ret.days', section: 'ret', title: 'Day 1 and day 7',
@@ -3092,6 +3411,93 @@ const TILES = [
       if (k === 'ask') { const ids = v === 'allowed' ? n.allowed : n.asked; return peopleTable(peopleBy(cx, ids), `${v === 'allowed' ? 'Allowed' : 'Answered'} the iOS dialog · ${ids.size} people`); }
       const g = n.groups.find(x => x.key === v);
       return peopleTable(g ? peopleBy(cx, g.ids) : [], `${g ? g.label : v} · ${g ? g.ids.size : 0} people`);
+    },
+  },
+  {
+    id: 'use.journey', section: 'use', title: 'First-week journey — morning notes and “Score feel right?”',
+    def: 'journey_note (sent, by step) → notif_tap t:morning (tapped, same step); score_match_shown → score_match answers. People, not events. 2.3+.',
+    natural: { days: 30 }, filters: BOTH,
+    view(cx) {
+      const u = needIdx(cx); if (u) return u;
+      const j = journey(cx.idx, cx.days), tid = this.id;
+      const answeredN = j.answered.reduce((n, a) => n + a.ids.size, 0);
+      return barRows(j.steps.map(x => ({ name: x.label, count: x.sent, x })), SERIES[3],
+          { tileId: tid, drill: r => r.x.ids.size ? 's|' + r.x.key : null, empty: 'No first-week morning note was sent in this range.',
+            fmt: r => `<b>${r.x.sent}</b> sent · ${escHtml(r.x.rate.text)} tapped${r.x.rate.directional ? ' <span class="qual">directional</span>' : ''}` })
+        + `<div class="gap-note">“Score feel right?” shown to <b>${j.shown.size}</b> people, answered by <b>${answeredN}</b>.</div>`
+        + barRows(j.answered.filter(a => a.ids.size).map(a => ({ name: a.label, count: a.ids.size, key: a.key })), SERIES[4],
+          { tileId: tid, drill: r => 'a|' + r.key, empty: 'No answers yet.', fmt: r => `<b>${r.count}</b> people` });
+    },
+    table(cx) {
+      const j = journey(cx.idx, cx.days);
+      return { cols: [{ key: 'item', label: 'Item' }, { key: 'people', label: 'People', num: true }, { key: 'tapped', label: 'Tapped', num: true }],
+               rows: [...j.steps.map(x => ({ item: x.label, people: x.sent, tapped: x.tapped, _drill: x.ids.size ? 's|' + x.key : null })),
+                      ...j.answered.map(a => ({ item: 'Score feel right? · ' + a.label, people: a.ids.size, tapped: null, _drill: a.ids.size ? 'a|' + a.key : null }))] };
+    },
+    drill(key, cx) {
+      const [k, v] = splitKey(key);
+      const j = journey(cx.idx, cx.days);
+      const g = k === 's' ? j.steps.find(x => x.key === v) : j.answered.find(x => x.key === v);
+      return peopleTable(g ? peopleBy(cx, g.ids) : [], `${g ? g.label : v} · ${g ? g.ids.size : 0} people`);
+    },
+  },
+  {
+    id: 'use.home23', section: 'use', title: 'Home and Learn on 2.3 — week, mood card, Learn tabs',
+    def: 'Latest home_sections per person: week (capsules = 2.3) and mood (2.3 builds only). learn_tab scores / setup; home_ai_tapped kind:close. People. 2.3+.',
+    natural: { days: 30 }, filters: BOTH,
+    view(cx) {
+      const u = needIdx(cx); if (u) return u;
+      const h = home23(cx.idx, cx.days), tid = this.id;
+      return `<div class="mini-h">Home’s week, latest reading (${h.reporting} people reporting)</div>`
+        + groupBars(tid, 'wk', h.week, SERIES[0], 'No phone reported Home’s sections in this range.')
+        + `<div class="mini-h">The mood card, latest reading (${h.moodReporting} people on 2.3)</div>`
+        + groupBars(tid, 'md', h.mood, SERIES[1], 'No 2.3 phone reported the mood card in this range.')
+        + `<div class="mini-h">Learn, by tab opened</div>`
+        + groupBars(tid, 'lt', h.learn, SERIES[2], 'Nobody opened Learn in this range.')
+        + `<div class="gap-note">Closed Home’s AI card (×): <span${drillAttr(tid, h.closed.size ? 'ai|close' : null, 'home_ai_tapped kind:close')}><b>${h.closed.size}</b> people</span>. A phone on 2.2 or older sends no mood token and is left out of the mood rows, not counted as absent.</div>`;
+    },
+    table(cx) {
+      const h = home23(cx.idx, cx.days);
+      return { cols: [{ key: 'group', label: 'Group' }, { key: 'item', label: 'Item' }, { key: 'people', label: 'People', num: true }],
+               rows: [...groupTable('Home week (latest)', 'wk', h.week), ...groupTable('Mood card (latest)', 'md', h.mood),
+                      ...groupTable('Learn tab', 'lt', h.learn),
+                      { group: 'Home AI card', item: 'closed (×)', people: h.closed.size, _drill: h.closed.size ? 'ai|close' : null }] };
+    },
+    drill(key, cx) {
+      const [k, v] = splitKey(key);
+      const h = home23(cx.idx, cx.days);
+      if (k === 'ai') return peopleTable(peopleBy(cx, h.closed), `Closed Home’s AI card · ${h.closed.size} people`);
+      if (k === 'wk') return groupDrill(cx, h.week, v, 'Home week · ');
+      if (k === 'md') return groupDrill(cx, h.mood, v, 'Mood card · ');
+      if (k === 'lt') return groupDrill(cx, h.learn, v, 'Learn · ');
+      return peopleTable([], 'Nothing here');
+    },
+  },
+  {
+    id: 'use.food23', section: 'use', title: 'Food on 2.3 — where entries came from, the Apple Health food card',
+    def: 'food_entry_added by src: (pick_hour, pick_sheet, quick are 2.3; entries and people). health_food_card shown → tapped / dismissed, people. 2.3+.',
+    natural: { days: 30 }, filters: BOTH,
+    view(cx) {
+      const u = needIdx(cx); if (u) return u;
+      const f = food23(cx.idx, cx.days), tid = this.id;
+      return `<div class="mini-h">Food entries, by where they came from</div>`
+        + groupBars(tid, 'src', f.src, SERIES[1], 'No food was logged in this range.', r => `<b>${r.x.entries}</b> entries · ${r.count} people`)
+        + `<div class="mini-h">The Apple Health food card</div>`
+        + groupBars(tid, 'card', f.card, SERIES[4], 'The Apple Health food card was not shown in this range.')
+        + `<div class="gap-note">Bars are sized by people. An entry with no src: (an older build) is not in these rows.</div>`;
+    },
+    table(cx) {
+      const f = food23(cx.idx, cx.days);
+      return { cols: [{ key: 'group', label: 'Group' }, { key: 'item', label: 'Item' }, { key: 'people', label: 'People', num: true }, { key: 'entries', label: 'Entries', num: true }],
+               rows: [...groupTable('Food entries', 'src', f.src, x => ({ entries: x.entries })),
+                      ...groupTable('Apple Health food card', 'card', f.card, () => ({ entries: null }))] };
+    },
+    drill(key, cx) {
+      const [k, v] = splitKey(key);
+      const f = food23(cx.idx, cx.days);
+      if (k === 'src') return groupDrill(cx, f.src, v, 'Logged food from ');
+      if (k === 'card') return groupDrill(cx, f.card, v, 'Apple Health food card · ');
+      return peopleTable([], 'Nothing here');
     },
   },
   {
@@ -3246,6 +3652,60 @@ const TILES = [
       const r = (cx.src.aiTier || []).find(x => String(x.day) === d);
       return { title: `AI tier on ${fmtDay(d)}`, cols: [{ key: 'day', label: 'Day (UTC)', fmt: fmtDay }, { key: 'bytes', label: 'Bytes on disk', num: true }, { key: 'mb', label: 'On disk', fmt: v => fmtMB(v) }],
                rows: r ? [{ day: d, bytes: Number(r.bytes), mb: Number(r.bytes) }] : [], empty: 'No reading that day.' };
+    },
+  },
+  {
+    id: 'use.friends', section: 'use', title: 'Friends — invites → accepts → people with a friend',
+    def: 'Has a friend = latest friends_state one/few/many, of people reporting one. Invites made and accepted, by source. Race states, errors. 2.3+, behind feature.friends.',
+    natural: { days: 30 }, filters: BOTH,
+    view(cx) {
+      const u = needIdx(cx); if (u) return u;
+      const f = friendsUse(cx.idx, cx.days), tid = this.id;
+      const st = f.steps;
+      return `<div class="kpis"><div${drillAttr(tid, f.hasIds.size ? 'has|friend' : null, 'People whose latest reading says one, few or many friends')}>${kpi('Has a friend', rateVal(f.has, true), rateSub(f.has, 'reporting'))}</div>`
+        + `<div>${kpi('Invites made · accepted', f.invites || f.accepts ? `${fmtInt(f.invites)} · ${fmtInt(f.accepts)}` : '<span class="dash">—</span>', 'in this range', 'Two counts, not a rate: an accept can belong to an invite made before the range')}</div></div>`
+        + `<div class="mini-h">Invites made, by door</div>`
+        + barRows(f.inv.map(x => ({ name: x.key, count: x.runs, persons: x.persons })), SERIES[1],
+            { tileId: tid, drill: r => 'inv|' + r.name, empty: 'No invite was made in this range.',
+              fmt: r => `<b>${r.count}</b> invites · ${r.persons} people` })
+        + `<div class="mini-h">Invites accepted, by how they arrived</div>`
+        + barRows(f.acc.map(x => ({ name: x.key, count: x.runs, persons: x.persons })), SERIES[2],
+            { tileId: tid, drill: r => 'acc|' + r.name, empty: 'No invite was accepted in this range.',
+              fmt: r => `<b>${r.count}</b> accepts · ${r.persons} people` })
+        + `<div class="mini-h">This week’s race, as people saw it</div>`
+        + barRows(f.race.map(x => ({ name: x.key, count: x.persons, runs: x.runs })), SERIES[3],
+            { tileId: tid, drill: r => 'race|' + r.name, empty: 'Nobody opened the race in this range.',
+              fmt: r => `<b>${r.count}</b> people · ${r.runs} views` })
+        + `<div class="mini-h">Errors people saw, step/kind</div>`
+        + barRows(f.errors.map(x => ({ name: x.key, count: x.runs, persons: x.persons })), SERIES[4],
+            { tileId: tid, drill: r => 'err|' + r.name, empty: 'No Friends error in this range.',
+              fmt: r => `<b>${r.count}</b> · ${r.persons} people` })
+        + `<div class="gap-note">Of those reporting, where they stand: ${FRIENDS_STEPS.map(s => `<span${drillAttr(tid, st[s].size ? 'step|' + s : null, 'Latest reading step ' + s)}>${s.replace('_', ' ')} ${st[s].size}</span>`).join(' · ')}. No reading yet is left out, not counted as none.</div>`;
+    },
+    table(cx) {
+      const f = friendsUse(cx.idx, cx.days);
+      const d = (n, k) => (n ? k : null);
+      return { cols: [{ key: 'group', label: 'Group' }, { key: 'item', label: 'Item' }, { key: 'people', label: 'People', num: true }, { key: 'events', label: 'Events', num: true }],
+               rows: [
+                 ...FRIENDS_STEPS.map(s => ({ group: 'Latest step', item: s, people: f.steps[s].size, events: null, _drill: d(f.steps[s].size, 'step|' + s) })),
+                 { group: 'Latest reading', item: 'has a friend', people: f.hasIds.size, events: null, _drill: d(f.hasIds.size, 'has|friend') },
+                 ...f.inv.map(x => ({ group: 'Invites made', item: x.key, people: x.persons, events: x.runs, _drill: 'inv|' + x.key })),
+                 ...f.acc.map(x => ({ group: 'Invites accepted', item: x.key, people: x.persons, events: x.runs, _drill: 'acc|' + x.key })),
+                 ...f.race.map(x => ({ group: 'Race seen', item: x.key, people: x.persons, events: x.runs, _drill: 'race|' + x.key })),
+                 ...f.errors.map(x => ({ group: 'Errors', item: x.key, people: x.persons, events: x.runs, _drill: 'err|' + x.key })),
+               ] };
+    },
+    drill(key, cx) {
+      const [k, v] = splitKey(key);
+      const f = friendsUse(cx.idx, cx.days);
+      const grp = (list, what) => { const g = list.find(x => x.key === v); return peopleTable(g ? peopleBy(cx, g.ids) : [], `${what} ${v} · ${g ? g.persons : 0} people`); };
+      if (k === 'has') return peopleTable(peopleBy(cx, f.hasIds), `Has a friend · ${f.hasIds.size} people`);
+      if (k === 'step') return peopleTable(peopleBy(cx, f.steps[v] || new Set()), `Latest step ${v} · ${(f.steps[v] || new Set()).size} people`);
+      if (k === 'inv') return grp(f.inv, 'Made an invite from');
+      if (k === 'acc') return grp(f.acc, 'Accepted an invite by');
+      if (k === 'race') return grp(f.race, 'Saw the race as');
+      if (k === 'err') return grp(f.errors, 'Saw the error');
+      return peopleTable([], 'Nothing here');
     },
   },
 
@@ -3924,10 +4384,19 @@ function buildDemo(opts) {
   // turns into a leaver or a decliner skips the grant block's draws, as such a person would.
   const rnd5 = mulberry32(20261017);
   const pick5 = arr => arr[Math.floor(rnd5() * arr.length)];
+  // First-week journey (Nov 4 2026): its own stream, so no earlier demo number moves.
+  const rndJ = mulberry32(20261104);
+  const pickJ = arr => arr[Math.floor(rndJ() * arr.length)];
   // Sign-in codes (2.2, Oct 24 2026) draw from a SIXTH stream, for the same reason.
   const rnd6 = mulberry32(20261024);
   // Approve in Axon (Nov 4 2026) — its own stream, so every older demo number stays put.
   const rnd7 = mulberry32(20261104);
+  // Friends (2.3 train B, Nov 9 2026) — its own stream too.
+  const rnd8 = mulberry32(20261109);
+  const pick8 = arr => arr[Math.floor(rnd8() * arr.length)];
+  // The 2.3 design train's surfaces (Nov 17 2026, Task 23) — its own stream too, so no older number moves.
+  const rnd9 = mulberry32(20261117);
+  const pick9 = arr => arr[Math.floor(rnd9() * arr.length)];
   const today = opts.today || todayIST();
   const last = lastCompleteDay(today);
   const SPAN = 70;
@@ -3983,6 +4452,11 @@ function buildDemo(opts) {
                  calDay: shiftDay(last, -Math.floor(rnd2() * 45)), calRevoke: rnd2() < 0.2, calGranted: false, calDenied: false, calRevoked: false };
     // Notification permission traits, all from rnd4: asked at all, the answer, Axon’s switch later.
     const t4 = { asked: rnd4() < 0.8, allowed: rnd4() < 0.7, appOff: rnd4() < 0.12, said: false };
+    // Friends traits, all from rnd8: on the flag, how far through the door, from which day, how many friends.
+    const t8 = { on: rnd8() < 0.6, step: pick8(['sign_in', 'name', 'ready', 'ready', 'ready']),
+                 day: shiftDay(last, -Math.floor(rnd8() * 60)), friends: pick8(['none', 'one', 'one', 'few', 'many']) };
+    // 2.3 traits, all from rnd9: on a 2.3 build at all, and from which day.
+    const t9 = { on: rnd9() < 0.5, day: shiftDay(last, -Math.floor(rnd9() * 45)), firstOpen: false };
 
     if (!p.legacy) {
       const hDay = 9 + Math.floor(rnd() * 9);
@@ -4089,6 +4563,15 @@ function buildDemo(opts) {
       if (rnd() < 0.15) push(p, day, hour, 'fitness_age_viewed', 'age');
       if (rnd() < 0.05) push(p, day, hour, 'share_opened', 'card:fitness_age');
       if (rnd() < 0.07) push(p, day, hour, 'notif_tap', 't:' + pick(['bedtime', 'recap', 'recap', 'warning', 'mind']));
+      if (rndJ() < 0.08) {
+        const st = pickJ(['day_one', 'day_one', 'day_two', 'day_three', 'day_seven']);
+        push(p, day, hour, 'journey_note', 's:' + st + '|at:' + pickJ(['now', 'scheduled']));
+        if (rndJ() < 0.4) push(p, day, hour, 'notif_tap', 't:morning|s:' + st);
+      }
+      if (rndJ() < 0.05) {
+        push(p, day, hour, 'score_match_shown', 'day:' + pickJ(['zero', 'one', 'two']));
+        if (rndJ() < 0.6) push(p, day, hour, 'score_match', pickJ(['yes', 'yes', 'yes', 'no', 'no|why:better', 'no|why:worse', 'no|why:unclear', 'no|why:no_watch']));
+      }
       if (rnd() < 0.25) push(p, day, hour, 'widget_state', 'n:' + (rnd() < 0.5 ? 0 : 1 + Math.floor(rnd() * 2)) + '|kinds:score|fams:circular');
       if (rnd() < 0.2) push(p, day, hour, 'watch_state', 'paired:' + (rnd() < 0.55 ? 'true' : 'false') + '|app:false|complication:false');
       if (rnd() < 0.05) push(p, day, hour, 'watch_open');
@@ -4116,6 +4599,30 @@ function buildDemo(opts) {
             push(p, day, hour, 'ai_signin_approve', 'state:' + (r < 0.45 ? 'shown' : r < 0.85 ? 'allowed' : r < 0.9 ? 'cancelled' : r < 0.94 ? 'expired' : r < 0.96 ? 'failed' : r < 0.98 ? 'throttled' : r < 0.99 ? 'off' : 'unavailable'), 17);
           }
         }
+      }
+      if (t8.on && day >= t8.day) {
+        const ready = t8.step === 'ready';
+        if (rnd8() < 0.8) push(p, day, hour, 'friends_state', `step:${t8.step}|friends:${ready ? t8.friends : 'none'}|sharing:${ready ? (rnd8() < 0.85 ? 'on' : 'off') : 'none'}`, 21);
+        if (ready && rnd8() < 0.15) push(p, day, hour, 'friends_invite_created', 'src:' + pick8(['page', 'page', 'home', 'fitage', 'promo']), 22);
+        if (ready && rnd8() < 0.06) push(p, day, hour, 'friends_invite_accepted', 'src:' + pick8(['link', 'link', 'code']), 23);
+        if (ready && t8.friends !== 'none' && rnd8() < 0.4) push(p, day, hour, 'friends_challenge_viewed', 'state:' + pick8(['lead', 'tied', 'behind', 'behind', 'empty']), 24);
+        if (rnd8() < 0.05) push(p, day, hour, 'friends_error', pick8(['step:preview|kind:not_found', 'step:accept|kind:already', 'step:invite|kind:failed', 'step:name|kind:name']), 25);
+      }
+      // ── 2.3 (rnd9 only): first open, Home, Learn, Food ──
+      if (t9.on && day >= t9.day) {
+        if (!t9.firstOpen) {
+          t9.firstOpen = true;
+          push(p, day, hour, 'first_read_counter_shown', pick9(['nights:true|workouts:true|steps:true', 'nights:true|workouts:false|steps:true', 'nights:false|workouts:false|steps:true']), 26);
+          if (rnd9() < 0.7) {
+            push(p, day, hour, 'notif_preask', 'shown', 27);
+            push(p, day, hour, 'notif_preask', rnd9() < 0.55 ? 'yes' : 'not_now', 28);
+          }
+        }
+        if (rnd9() < 0.5) push(p, day, hour, 'home_sections', `setup:absent|record:absent|week:${pick9(['capsules', 'capsules', 'absent'])}|fit_age:shown|mood:${pick9(['shown', 'left', 'left', 'absent'])}`, 29);
+        if (rnd9() < 0.04) push(p, day, hour, 'learn_tab', pick9(['scores', 'scores', 'setup']), 30);
+        if (rnd9() < 0.02) push(p, day, hour, 'home_ai_tapped', 'kind:close', 31);
+        if (rnd9() < 0.06) push(p, day, hour, 'food_entry_added', 'meal:' + pick9(['Breakfast', 'Lunch', 'Dinner']) + '|src:' + pick9(['pick_hour', 'pick_hour', 'pick_sheet', 'quick', 'search']), 32);
+        if (rnd9() < 0.02) push(p, day, hour, 'health_food_card', pick9(['shown', 'shown', 'tapped', 'dismissed']), 33);
       }
       const calIsOn = t2.calOn && day >= t2.calDay && !(t2.calRevoke && day >= shiftDay(t2.calDay, 20));
       if (rnd2() < 0.7) push(p, day, hour, 'calendar_state', calIsOn ? 'on' : 'off', 14);
@@ -4832,6 +5339,112 @@ function runSelfTest() {
     ok('D-37: the new tiles print no threshold, only counts and shares', !/(?:above|below|over|under) \d+ ?%/.test(txt));
   }
 
+  // ── P2b. Friends (2.3 train B, Nov 9 2026) ───────────────────────────────
+  {
+    const ft = TILES.find(t => t.id === 'use.friends');
+    const EVENTS_FR = ['friends_invite_created', 'friends_invite_accepted', 'friends_state', 'friends_challenge_viewed', 'friends_error'];
+    ok('friends: the tile is in What they use, after the AI tier tile and before feedback, both filters, a drill and a table',
+       !!ft && ft.section === 'use' && TILES.indexOf(ft) === TILES.findIndex(t => t.id === 'use.aitier') + 1 && TILES.indexOf(ft) < TILES.findIndex(t => t.id === 'fb.feedback')
+       && ft.filters.version === true && ft.filters.country === true && !/\n/.test(ft.def) && ft.def.length <= 200 && typeof ft.drill === 'function');
+    // The names the reducer counts are the app's (FriendsAnalytics.swift / EventLogService).
+    const named = [...new Set((String(friendsUse) + String(friendsReading)).match(/'(friends_[a-z_]+)'/g).map(x => x.slice(1, -1)))].sort();
+    eq('friends: the reducer names exactly the app’s event names', named, EVENTS_FR.slice().sort());
+    eq('friends: the steps and count buckets are the app’s, verbatim', [FRIENDS_STEPS, FRIENDS_COUNTS], [['sign_in', 'name', 'ready'], ['none', 'one', 'few', 'many']]);
+    const fDemo = buildDemo({ today: todayIST(), nowMs: NOW });
+    const fam = fDemo.fleet.filter(r => /^friends_/.test(r.event));
+    ok('friends: the demo emits all five names and no others, digit-free', EVENTS_FR.every(e => fam.some(r => r.event === e)) && fam.every(r => EVENTS_FR.includes(r.event) && !/\d/.test(r.data)));
+    const rd = completeDays(TODAY, 7);
+    const F1 = buildIndex([
+      fe('a', '2026-09-15', 'friends_state', 'step:name|friends:none|sharing:none', { ts: '2026-09-15T05:00:00Z' }),
+      fe('a', '2026-09-17', 'friends_state', 'step:ready|friends:one|sharing:on', { ts: '2026-09-17T05:00:00Z' }),
+      fe('b', '2026-09-16', 'friends_state', 'step:ready|friends:none|sharing:on'), fe('c', '2026-09-16', 'friends_state', 'step:sign_in|friends:none|sharing:none'),
+      fe('d', '2026-09-16', 'friends_state', 'oops'), fe('e', '2026-09-16', 'tab_viewed', 'body'),
+      fe('a', '2026-09-16', 'friends_invite_created', 'src:page'), fe('a', '2026-09-17', 'friends_invite_created', 'src:home'), fe('b', '2026-09-17', 'friends_invite_created', 'src:page'),
+      fe('b', '2026-09-17', 'friends_invite_accepted', 'src:link'),
+      fe('a', '2026-09-17', 'friends_challenge_viewed', 'state:lead'), fe('b', '2026-09-17', 'friends_error', 'step:accept|kind:already'),
+    ], [], TODAY);
+    const f1 = friendsUse(F1, rd);
+    eq('friends: has a friend is the LATEST reading, of people reporting (a malformed reading is left out)', [f1.has.text, f1.known], ['1 of 3', 3]);
+    eq('friends: steps by latest reading', FRIENDS_STEPS.map(s => f1.steps[s].size), [1, 0, 2]);
+    eq('friends: invites by door, accepts by arrival, two counts (never a ratio)', [f1.inv.map(x => [x.key, x.runs]), f1.acc.map(x => [x.key, x.runs]), f1.invites, f1.accepts, 'accRate' in f1], [[['page', 2], ['home', 1]], [['link', 1]], 3, 1, false]);
+    eq('friends: errors keyed step/kind', f1.errors.map(x => x.key), ['accept/already']);
+    const e1 = buildIndex([fe('z', '2026-09-17', 'tab_viewed', 'body')], [], TODAY);
+    eq('friends: absent is a gap, never a zero', [friendsUse(e1, rd).has.text, friendsUse(e1, rd).invites, friendsUse(e1, rd).inv.length], ['—', 0, 0]);
+    const fB = buildBase(Object.assign({ sourceErrors: {}, fleetCapped: false, funnelCapped: false }, fDemo), defaultFilters(), todayIST(), NOW);
+    const cx = tileCtx(ft, fB);
+    const keys = [...ft.view.call(ft, cx).matchAll(/data-drill="([^"]+)"/g)].map(m => m[1].replace(/&amp;/g, '&').split('::')[1]);
+    const bad = [...keys, ...ft.table(cx).rows.map(r => r._drill).filter(Boolean)].filter(k => { const d = ft.drill.call(ft, k, cx); return !d || !d.rows.length; });
+    ok('friends: the tile draws on the demo with drill targets, and every one opens a non-empty slice', keys.length >= 5 && bad.length === 0);
+    const txt = ft.title + ' ' + ft.def + ' ' + strip(tileHtml(ft, fB));
+    eq('D-37: no verdict, target, goal, kill, pace or projection word on the Friends tile', (txt.match(/\b(verdict|targets?|goals?|kill|pace|on pace|on track|projected|projection|forecast|should|act now|watch|late after|nothing to decide)\b/i) || [null])[0], null);
+  }
+
+  // ── P2c. The 2.3 design train's surfaces (Nov 17 2026, plan Task 23) ──────
+  {
+    const IDS = ['new.firstopen23', 'use.home23', 'use.food23'];
+    const tiles = IDS.map(id => TILES.find(t => t.id === id));
+    ok('2.3 tiles: all three registered — first open in New users after the Health wait; Home/Learn and Food in What they use, before campaigns',
+       tiles.every(Boolean) && tiles[0].section === 'new' && TILES.indexOf(tiles[0]) === TILES.findIndex(t => t.id === 'new.healthwait') + 1
+       && tiles[1].section === 'use' && tiles[2].section === 'use' && TILES.indexOf(tiles[1]) === TILES.findIndex(t => t.id === 'use.journey') + 1
+       && TILES.indexOf(tiles[2]) === TILES.indexOf(tiles[1]) + 1 && TILES.indexOf(tiles[2]) + 1 === TILES.findIndex(t => t.id === 'use.campaigns'));
+    ok('2.3 tiles: one-line definitions ≤ 200 chars, a natural window, both filters honoured, a drill and a table',
+       tiles.every(t => t && !/\n/.test(t.def) && t.def.length <= 200 && !!t.natural && t.filters.version === true && t.filters.country === true && typeof t.drill === 'function' && typeof t.table === 'function'));
+    // The names and tokens are the app's, verbatim (EventLogService / AnalyticsGates / FoodLogSource / OnboardingFlow).
+    const named = [...new Set((String(firstOpen23) + String(home23) + String(food23)).match(/'([a-z]+_[a-z_]+)'/g).map(x => x.slice(1, -1)))].sort();
+    eq('2.3: the reducers name exactly the app’s event names', named,
+       ['first_read_counter_shown', 'food_entry_added', 'health_food_card', 'home_ai_tapped', 'home_sections', 'learn_tab', 'notif_permission', 'notif_preask', 'onboarding_complete'].sort());
+    eq('2.3: the vocabularies are the app’s, verbatim',
+       [FIRST_READ_COUNTERS.map(x => x[0]), NOTIF_PREASK_ROWS.map(x => x[0]), FOOD_SRC_ROWS.map(x => x[0]).sort(), HEALTH_FOOD_CARD_ROWS.map(x => x[0]), HOME_WEEK_ROWS.map(x => x[0]).sort(), HOME_MOOD_ROWS.map(x => x[0]).sort(), LEARN_TAB_ROWS.map(x => x[0])],
+       [['nights', 'workouts', 'steps'], ['shown', 'yes', 'not_now'], ['ai', 'pick_hour', 'pick_sheet', 'quick', 'repeat', 'search', 'shelf'], ['shown', 'tapped', 'dismissed'], ['absent', 'capsules', 'shown'], ['absent', 'left', 'shown'], ['scores', 'setup']]);
+    const rd = completeDays(TODAY, 7);
+    const X = buildIndex([
+      fe('a', '2026-09-15', 'first_read_counter_shown', 'nights:true|workouts:false|steps:true', { v: '2.3' }),
+      fe('a', '2026-09-15', 'onboarding_complete', 'flow:4|skip:1', { v: '2.3' }),
+      fe('b', '2026-09-15', 'onboarding_complete', 'flow:4', { v: '2.3' }), fe('c', '2026-09-15', 'onboarding_complete', null, { v: '2.2' }),
+      fe('a', '2026-09-16', 'notif_preask', 'shown', { v: '2.3' }), fe('a', '2026-09-16', 'notif_preask', 'yes', { v: '2.3' }),
+      fe('a', '2026-09-16', 'notif_permission', 'granted:true', { v: '2.3' }),
+      fe('b', '2026-09-16', 'notif_preask', 'shown', { v: '2.3' }), fe('b', '2026-09-16', 'notif_preask', 'not_now', { v: '2.3' }),
+      fe('a', '2026-09-15', 'home_sections', 'setup:absent|record:absent|week:shown|fit_age:shown|mood:shown', { v: '2.3', ts: '2026-09-15T05:00:00Z' }),
+      fe('a', '2026-09-17', 'home_sections', 'setup:absent|record:absent|week:capsules|fit_age:shown|mood:left', { v: '2.3', ts: '2026-09-17T05:00:00Z' }),
+      fe('c', '2026-09-17', 'home_sections', 'setup:absent|record:absent|week:shown|fit_age:shown', { v: '2.2' }),
+      fe('a', '2026-09-17', 'learn_tab', 'scores', { v: '2.3' }), fe('a', '2026-09-17', 'learn_tab', 'setup', { v: '2.3' }), fe('b', '2026-09-17', 'learn_tab', 'scores', { v: '2.3' }),
+      fe('b', '2026-09-17', 'home_ai_tapped', 'kind:close', { v: '2.3' }), fe('c', '2026-09-17', 'home_ai_tapped', 'kind:connect', { v: '2.2' }),
+      fe('a', '2026-09-16', 'food_entry_added', 'meal:Breakfast|src:pick_hour', { v: '2.3' }), fe('a', '2026-09-17', 'food_entry_added', 'meal:Lunch|src:pick_hour', { v: '2.3' }),
+      fe('b', '2026-09-17', 'food_entry_added', 'meal:Lunch|src:quick', { v: '2.3' }), fe('c', '2026-09-17', 'food_entry_added', 'meal:Lunch|src:shelf', { v: '2.2' }),
+      fe('b', '2026-09-17', 'health_food_card', 'shown', { v: '2.3' }), fe('b', '2026-09-17', 'health_food_card', 'dismissed', { v: '2.3' }),
+    ], [], TODAY);
+    const f = firstOpen23(X, rd), h = home23(X, rd), d = food23(X, rd);
+    const n = rows => rows.filter(x => x.ids.size).map(x => [x.key, x.ids.size]);
+    eq('2.3 first open: counters by presence, flow:4 finished (a 2.2 completion is not), Skip by page, the card, allowed after Yes',
+       [n(f.counters), f.saw.size, f.finished.size, n(f.skipRows), n(f.preask), f.allowedAfterYes.size], [[['nights', 1], ['steps', 1]], 1, 2, [['1', 1]], [['shown', 2], ['yes', 1], ['not_now', 1]], 1]);
+    eq('2.3 home: week and mood by LATEST reading; a 2.2 phone is in the week rows and out of the mood rows; Learn by tab; the AI card ×',
+       [n(h.week), h.reporting, n(h.mood), h.moodReporting, n(h.learn), h.closed.size], [[['capsules', 1], ['shown', 1]], 2, [['left', 1]], 1, [['scores', 2], ['setup', 1]], 1]);
+    eq('2.3 food: entries and people by src, the Health food card by people',
+       [d.src.filter(x => x.ids.size).map(x => [x.key, x.ids.size, x.entries]), n(d.card)], [[['pick_hour', 1, 2], ['quick', 1, 1], ['shelf', 1, 1]], [['shown', 1], ['dismissed', 1]]]);
+    const E = buildIndex([fe('z', '2026-09-17', 'tab_viewed', 'body')], [], TODAY);
+    const e1 = firstOpen23(E, rd), e2 = home23(E, rd), e3 = food23(E, rd);
+    ok('2.3: absent is a gap — no row has people, and each tile says so in words, never a 0 bar',
+       [...e1.counters, ...e1.skipRows, ...e1.preask, ...e2.week, ...e2.mood, ...e2.learn, ...e3.src, ...e3.card].every(x => x.ids.size === 0)
+       && !/data-drill/.test(groupBars('t', 'x', e3.src, SERIES[0], 'none')));
+    const dm = buildDemo({ today: todayIST(), nowMs: NOW });
+    const dB = buildBase(Object.assign({ sourceErrors: {}, fleetCapped: false, funnelCapped: false }, dm), defaultFilters(), todayIST(), NOW);
+    const bad = [];
+    let total = 0;
+    for (const t of tiles) {
+      const cx = tileCtx(t, dB);
+      const keys = [...t.view.call(t, cx).matchAll(/data-drill="([^"]+)"/g)].map(m => m[1].replace(/&amp;/g, '&').split('::')[1]);
+      for (const k of [...keys, ...t.table(cx).rows.map(r => r._drill).filter(Boolean)]) { total++; const s = t.drill.call(t, k, cx); if (!s || !s.rows.length) bad.push(t.id + ' ' + k); }
+    }
+    ok('2.3 tiles: each draws on the demo with drill targets, and every one opens a non-empty slice', total >= 15 && bad.length === 0);
+    const txt = tiles.map(t => t.title + ' ' + t.def + ' ' + strip(tileHtml(t, dB))).join(' ');
+    eq('D-37: no verdict, target, goal, kill, pace or projection word on the 2.3 tiles', (txt.match(/\b(verdict|targets?|goals?|kill|pace|on pace|on track|projected|projection|forecast|should|act now|watch|late after|nothing to decide)\b/i) || [null])[0], null);
+    ok('D-37: the 2.3 tiles print no threshold, only counts and shares', !/(?:above|below|over|under) \d+ ?%/.test(txt));
+    // Go-live check 2: an existing tile must not change meaning. Campaigns read promo_* by id, so
+    // the draft learn-setup-2026 lands in its own row; the onboarding funnel already labels by flow.
+    const C = campaigns(buildIndex([fe('a', '2026-09-17', 'promo_shown', 'learn-setup-2026', { v: '2.3' }), fe('a', '2026-09-17', 'promo_cta', 'learn-setup-2026', { v: '2.3' })], [], TODAY), rd);
+    eq('2.3: the learn-setup-2026 campaign reads in the campaigns tile as its own row', C.map(x => [x.id, x.shown, x.tapped]), [['learn-setup-2026', 1, 1]]);
+  }
+
   // ── P3. Notification reach (2.1.1, Oct 15 2026) ─────────────────────────
   {
     const N1 = buildIndex([
@@ -5010,9 +5623,20 @@ function runSelfTest() {
     // G6 — the furthest onboarding page, the Health sheet answered.
     const ob = onboardingLeft(ix, days30, TODAY);
     eq('onboarding: installs with a finished first local day, those who finished, those who did not', [ob.installs, ob.finished, ob.left], [fdp.total, fdp.total - 2, 2]);
-    eq('onboarding: the furthest page wins over a swipe back; no step row = the Welcome page', ob.pages.map(g => [g.page, ids(g.people), g.answered.length]),
+    eq('onboarding: the furthest page wins over a swipe back; no step row = the Welcome page', ob.pages.filter(g => g.flow === 5).map(g => [g.page, ids(g.people), g.answered.length]),
        [[0, ['ob0'], 0], [1, [], 0], [2, [], 0], [3, ['ob'], 1], [4, [], 0]]);
-    eq('onboarding: five pages, the order the app shows them', ONBOARDING_PAGES.length, 5);
+    eq('onboarding: two flows, labelled by flow — four pages then five, the order each app shows them',
+       ONBOARDING_PAGES.map(g => `${g.flow}:${g.page}`), ['4:0', '4:1', '4:2', '4:3', '5:0', '5:1', '5:2', '5:3', '5:4']);
+    eq('onboarding: tokenInt reads a 2.3 step — page:2|flow:4', [tokenInt('page:2|flow:4', 'page'), tokenInt('page:2|flow:4', 'flow')], [2, 4]);
+    // 2.3: the same page NUMBER lands in its own flow's row (old Health = 3, new Health = 2).
+    const OB4 = buildIndex([
+      ...base('f4', KOL, T0).map(r => ({ ...r, v: '2.3' })),
+      at('f4', k(T0, 1), 'onboarding_step', 'page:1|flow:4', { tz: KOL, v: '2.3' }), at('f4', k(T0, 2), 'onboarding_step', 'page:2|flow:4', { tz: KOL, v: '2.3' }),
+      ...base('w4', KOL, T0).map(r => ({ ...r, v: '2.3' })),
+    ], [], TODAY);
+    const ob4 = onboardingLeft(OB4, days30, TODAY);
+    eq('onboarding: flow:4 page 2 is “Connect Apple Health”; a 2.3 install with no step row is the four-step Welcome',
+       ob4.pages.filter(g => g.n).map(g => [g.label, ids(g.people)]), [['4-step · 1 · Welcome', ['w4']], ['4-step · 3 · Connect Apple Health', ['f4']]]);
 
     // G11 — the wait bands, counts only.
     const W = buildIndex([
@@ -5066,7 +5690,7 @@ function runSelfTest() {
     ok('review: app_close counts by when its session began — 23:50 to 00:10 is not a next-day return', !av.groups.find(g => g.key === 'score').back.some(p => p.id === 'mid'));
     const avo = onboardingLeft(AV, days30, TODAY);
     ok('review: onboarding finished after local midnight is "left on day one" in both tiles, and counted as finished later',
-       placeOf('late') === 'onboarding' && avo.pages[4].people.some(p => p.id === 'late') && avo.laterFinished === 1);
+       placeOf('late') === 'onboarding' && avo.pages.find(g => g.flow === 5 && g.page === 4).people.some(p => p.id === 'late') && avo.laterFinished === 1);
     eq('review: the wait tile leaves out a count that may still be running', healthWait(buildIndex([at('now', '2026-09-18T05:00:00Z', 'first_sync_state', 'state:syncing', { tz: KOL })], [], TODAY), days30, TODAY).stopped.length, 0);
     // G8 — ready split by a score that local day.
     const G8 = buildIndex([
@@ -5354,6 +5978,54 @@ function runSelfTest() {
       ok('names: the drill keeps Apple’s raw value, word for word', !!dr && dr.rows.some(r => r.source === 'App referrer') && !dr.rows.some(r => r.source === 'Another app (e.g. AppRaven, Reddit app)'));
       ok('names: and says the column is Apple’s', !!dr && dr.cols[0].label === 'Source, as Apple names it');
     }
+  }
+
+  // ── S. Disk IO: keyset pages, one full fleet read, 30-day logs ──────────
+  {
+    const ts = '2026-11-30T11:38:00.123456+00:00', id = 'abc';
+    eq('keyset: the first page is a limit, with no skipped rows',
+       pageQuery('id,ts', 'ts.desc,id.desc', '', null, 1000),
+       'select=id,ts&order=ts.desc,id.desc&limit=1000');
+    eq('keyset: the next page is a descending (ts, id) cursor',
+       keysetBefore('ts', ts, id),
+       `or=(ts.lt.${pgVal(ts)},and(ts.eq.${pgVal(ts)},id.lt.${pgVal(id)}))`);
+    const q2 = pageQuery('id,created_at', 'created_at.desc,id.desc', 'level=eq.info&', { ts: '2026-11-01T00:00:00Z', id: 'u1' }, 1000);
+    ok('keyset: app_logs walks created_at then id, and the query never skips rows',
+       q2.startsWith('select=id,created_at&level=eq.info&or=(created_at.lt.') && q2.includes(',id.lt.') && q2.endsWith('&order=created_at.desc,id.desc&limit=1000') && !new RegExp('off' + 'set=').test(q2));
+    const lit = pgVal(ts);
+    ok('keyset: a timestamp is quoted and its plus is not a space',
+       lit === encodeURIComponent('"' + ts + '"') && lit.includes('%2B') && !lit.includes('+'));
+    ok('fetch: the page never asks to skip rows or for an exact count',
+       !new RegExp('off' + 'set=').test(pageSource) && !new RegExp('count' + '=exact').test(pageSource));
+    ok('fetch: the refresh stays at least 10 minutes', REFRESH_MINS >= 10);
+    const prevW = fleetWatermark, prevFleet = D.fleet;
+    fleetWatermark = null; D.fleet = null;
+    eq('fetch: the first fleet read is not narrowed', fleetReadFilter(), '');
+    D.fleet = [{ id: 'a', ts: '2026-11-30T12:00:00.000Z' }];
+    fleetWatermark = '2026-11-30T12:00:00.000Z';
+    eq('fetch: a later fleet read starts 48 hours before the newest ts kept (late offline events)',
+       fleetReadFilter(), `ts=gte.${pgVal('2026-11-28T12:00:00.000Z')}&`);
+    fleetWatermark = prevW; D.fleet = prevFleet;
+    eq('logs: the window is the 30-day retention', LOG_WINDOW_MS, 30 * 24 * 60 * 60 * 1000);
+    ok('logs: funnel and write failures bound created_at and project the keys the reducers read',
+       /logSinceParam\(/.test(String(fetchFunnelLogs)) && /payload->b,payload->iid/.test(String(fetchFunnelLogs))
+       && /logSinceParam\(/.test(String(fetchWriteFailures)) && /payload->code,payload->v/.test(String(fetchWriteFailures))
+       && /LOG_WINDOW_MS/.test(String(logSinceParam)));
+    const flat = { message: 'write_failed:upsert_profile', created_at: '2026-09-18T05:00:00Z', code: '42501', v: '1.9.6' };
+    nestPayload(flat, ['code', 'v']);
+    eq('logs: a projected write failure is payload.code and payload.v',
+       [flat.code, flat.v, flat.payload], [undefined, undefined, { code: '42501', v: '1.9.6' }]);
+    const funnel = { message: 'funnel:app_first_launch', b: '1', iid: 'iid-1' };
+    nestPayload(funnel, ['b', 'iid']);
+    eq('logs: a projected funnel row keeps b and iid on payload', funnel.payload, { b: '1', iid: 'iid-1' });
+    eq('fleet: a refresh merges by id and the incoming row wins',
+       mergeById(
+         [{ id: 'a', ts: '2026-11-01T00:00:00Z', event: 'old' }, { id: 'b', ts: '2026-11-01T00:00:00Z' }],
+         [{ id: 'a', ts: '2026-11-02T00:00:00Z', event: 'new' }, { id: 'c', ts: '2026-11-02T00:00:00Z' }]
+       ).map(r => r.id + ':' + (r.event || '')),
+       ['a:new', 'c:', 'b:']);
+    ok('fetch: fleet goes through the read filter, and nothing here polls the events table',
+       /fleetReadFilter\(/.test(String(fetchFleet)) && !/'events'/.test(String(fetchAll)));
   }
 
   const fails = R.filter(r => !r.pass);
