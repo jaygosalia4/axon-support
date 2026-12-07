@@ -548,7 +548,16 @@ function saveSession(d) {
   refreshToken = d.refresh_token || refreshToken;
   tokenExpiresAt = Date.now() + ((d.expires_in || 3600) * 1000);
 }
-async function refreshSession() {
+/// ONE refresh at a time (Dec 7 2026). `fetchAll` started its reads together, so every
+/// read that found the token near expiry used to start its own refresh: bursts of 9+
+/// parallel refreshes, Supabase answering 409 to all but one, ~130 refreshes a day.
+/// Every caller now waits on the same promise.
+let refreshInFlight = null;
+function refreshSession() {
+  if (!refreshInFlight) refreshInFlight = refreshSessionOnce().finally(() => { refreshInFlight = null; });
+  return refreshInFlight;
+}
+async function refreshSessionOnce() {
   if (!refreshToken) return false;
   try {
     const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
@@ -652,8 +661,14 @@ function keysetBefore(timeCol, timeVal, idVal) {
 function orderTimeCol(orderCols) {
   return String(orderCols).split(',')[0].split('.')[0].trim();
 }
+/// The cursor also goes in as a plain `time <= cursor` filter (Dec 7 2026). With the
+/// OR alone Postgres cannot start its index walk AT the cursor: each page re-read the
+/// rows before it, so a full-history read grew with the square of the table, and on
+/// the small database those reads hit the statement timeout (500s on fleet_events).
+/// `lte` is an index range; the OR then only trims rows sharing the cursor's time.
 function pageQuery(selectCols, orderCols, filter, cursor, pageSize) {
-  const cursorQ = cursor ? `${keysetBefore(orderTimeCol(orderCols), cursor.ts, cursor.id)}&` : '';
+  const tc = orderTimeCol(orderCols);
+  const cursorQ = cursor ? `${tc}=lte.${pgVal(cursor.ts)}&${keysetBefore(tc, cursor.ts, cursor.id)}&` : '';
   return `select=${selectCols}&${filter}${cursorQ}order=${orderCols}&limit=${pageSize}`;
 }
 function isoBefore(iso, ms) {
@@ -801,24 +816,63 @@ const D = {
   demo: false,
 };
 
-async function fetchAll() {
+// ── Load discipline (Dec 7 2026) ──────────────────────────────────────────
+// The database is a small shared instance and the app's own reads and writes
+// go through the same few connections. In the Dec 6 backend stall this page's
+// reads were most of the 504s. So: at most READ_POOL reads at once, one
+// refresh at a time, no timed refresh while the tab is hidden, and after a
+// server error the timed refresh waits longer (10 → 20 → 40 → 60 minutes).
+// The Refresh button always reads now.
+const READ_POOL = 2;
+const BACKOFF_MAX_MINS = 60;
+let fetchRunning = null, lastFetchAt = 0, failStreak = 0, backoffUntil = 0;
+/// Runs the thunks at most `n` at a time; results keep their order.
+async function inPool(thunks, n) {
+  const out = new Array(thunks.length);
+  let next = 0;
+  const worker = async () => { while (next < thunks.length) { const k = next++; out[k] = await thunks[k](); } };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(n, thunks.length)) }, worker));
+  return out;
+}
+/// A 5xx, a 408/429 or no answer at all = the server is struggling; a 401/403/404 is not.
+function isServerTrouble(e) {
+  const st = e && e.status;
+  return st == null || st >= 500 || st === 408 || st === 429;
+}
+function backoffMins(streak) {
+  return streak <= 0 ? 0 : Math.min(BACKOFF_MAX_MINS, REFRESH_MINS * Math.pow(2, streak - 1));
+}
+/// The timed refresh: skipped while hidden, while a read runs, or inside a back-off.
+function timedRefreshDue(now) {
+  if (!accessToken || fetchRunning) return false;
+  if (typeof document !== 'undefined' && document.hidden) return false;
+  return now >= backoffUntil && now - lastFetchAt >= REFRESH_MINS * 60 * 1000 - 5000;
+}
+function fetchAll() {
+  if (!fetchRunning) fetchRunning = fetchAllOnce().finally(() => { fetchRunning = null; });
+  return fetchRunning;
+}
+async function fetchAllOnce() {
   const btn = document.getElementById('refresh-btn');
   btn.disabled = true; btn.textContent = 'Loading…';
   const errors = [];
   const note = (table) => (e) => { errors.push(e); D.sourceErrors[table] = shortErr(e); return null; };
   try {
-    const [fleet, excl, dls, runs, funnel, wf, profs, fbs, store, aiTier] = await Promise.all([
-      fetchFleet().catch(note('fleet_events')),
-      fetchExcluded().catch(note('fleet_excluded_persons')),
-      fetchDownloads().catch(note('asc_downloads_daily')),
-      fetchSyncRuns().catch(note('sync_runs')),
-      fetchFunnelLogs().catch(note('app_logs (funnel)')),
-      fetchWriteFailures().catch(note('app_logs (write failures)')),
-      fetchProfiles().catch(note('profiles')),
-      fetchFeedback().catch(note('feedback')),
-      fetchStore().catch(note('store_snapshot')),
-      fetchAiTier().catch(note('ai_admin_tier_history')),
-    ]);
+    const [fleet, excl, dls, runs, funnel, wf, profs, fbs, store, aiTier] = await inPool([
+      () => fetchFleet().catch(note('fleet_events')),
+      () => fetchExcluded().catch(note('fleet_excluded_persons')),
+      () => fetchDownloads().catch(note('asc_downloads_daily')),
+      () => fetchSyncRuns().catch(note('sync_runs')),
+      () => fetchFunnelLogs().catch(note('app_logs (funnel)')),
+      () => fetchWriteFailures().catch(note('app_logs (write failures)')),
+      () => fetchProfiles().catch(note('profiles')),
+      () => fetchFeedback().catch(note('feedback')),
+      () => fetchStore().catch(note('store_snapshot')),
+      () => fetchAiTier().catch(note('ai_admin_tier_history')),
+    ], READ_POOL);
+    lastFetchAt = Date.now();
+    failStreak = errors.some(isServerTrouble) ? failStreak + 1 : 0;
+    backoffUntil = lastFetchAt + backoffMins(failStreak) * 60 * 1000;
     if (fleet)  {
       D.fleet = fleet.rows; D.fleetCapped = fleet.capped; D.fleetCap = fleet.cap; D.sourceErrors['fleet_events'] = null;
       if (fleet.watermark) fleetWatermark = laterIso(fleetWatermark, fleet.watermark);
@@ -838,8 +892,9 @@ async function fetchAll() {
 
     const stamp = new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kolkata' });
     const lu = document.getElementById('last-updated');
+    const waitNote = failStreak ? ` · server busy, next timed read in ${backoffMins(failStreak)} min` : '';
     if (!errors.length) lu.textContent = `Updated ${stamp} IST`;
-    else if (D.fleet) lu.textContent = `Updated ${stamp} IST · ${errors.length} ${errors.length === 1 ? 'source' : 'sources'} unread`;
+    else if (D.fleet) lu.textContent = `Updated ${stamp} IST · ${errors.length} ${errors.length === 1 ? 'source' : 'sources'} unread${waitNote}`;
     else lu.textContent = `Error: ${errors.map(e => e.message).join('; ')}`;
     if (errors.some(e => e.status === 401 || e.status === 403) && !fleet && !profs) sessionLost();
   } catch (e) {
@@ -1786,14 +1841,21 @@ const FIT_AGE_HOME_VERSION = '2.1.1';
 const FIT_AGE_SCREEN = { key: 'tab:fit_age', label: 'Fit Age (any door)',
   def: 'Fit Age opened: tab_viewed fit_age (the tab, up to 2.1) or fitness_age_viewed (the page, from Home or a promo, 2.1.1+). A person counts once a week.',
   test: r => r.event === 'fitness_age_viewed' || (r.event === 'tab_viewed' && r.data === 'fit_age') };
+/// Dec 7 2026: the four score pages are where people spend their time after Home, and the
+/// grid only listed tabs. `view_detail <page>` fires when a score page appears (the detail
+/// views' onAppear; `biorecharge` is Readiness's old internal name), so each is a row too.
+const DETAIL_LABEL = { biorecharge: 'Readiness page', sleep: 'Sleep page', recovery: 'Recovery page', strain: 'Strain page', calendar: 'Calendar page' };
 function screenItems(idx) {
-  const seen = new Set();
+  const seen = new Set(), pages = new Set();
   for (const p of idx.list) for (const r of p.rows) {
     if (r.event === 'tab_viewed' && typeof r.data === 'string' && /^[a-z_]{1,24}$/.test(r.data)) seen.add(r.data);
     else if (r.event === 'fitness_age_viewed') seen.add('fit_age');
+    else if (r.event === 'view_detail' && typeof r.data === 'string' && /^[a-z_]{1,24}$/.test(r.data)) pages.add(r.data);
   }
   return [...seen].sort().map(t => t === 'fit_age' ? FIT_AGE_SCREEN
-    : ({ key: 'tab:' + t, label: TAB_LABEL[t] || t, def: `tab_viewed ${t}`, test: r => r.event === 'tab_viewed' && r.data === t }));
+    : ({ key: 'tab:' + t, label: TAB_LABEL[t] || t, def: `tab_viewed ${t}`, test: r => r.event === 'tab_viewed' && r.data === t }))
+    .concat([...pages].sort((a, b) => (DETAIL_LABEL[a] || 'z' + a).localeCompare(DETAIL_LABEL[b] || 'z' + b)).map(d =>
+      ({ key: 'page:' + d, label: DETAIL_LABEL[d] || d + ' page', def: `view_detail ${d} — the page appeared`, test: r => r.event === 'view_detail' && r.data === d })));
 }
 /// Fit Age opens per 100 active person-days, split at the build that moved Fit Age to Home. A
 /// person-day is a person with any event that day, on that side of the split; an open is
@@ -1830,6 +1892,11 @@ const FEATURE_ITEMS = [
   { key: 'widget',    label: 'Has a widget',      def: 'widget_state with n > 0 — a daily device reading, not a tap.', test: r => r.event === 'widget_state' && (tokenInt(r.data, 'n') || 0) > 0 },
   { key: 'watch',     label: 'Opened the Watch app', def: 'watch_open — at most once per watch-day.', test: r => r.event === 'watch_open' },
   { key: 'notif',     label: 'Tapped a notification', def: 'notif_tap — the kind only.', test: r => r.event === 'notif_tap' },
+  // Dec 7 2026: features live on 2.3.1 that the grid did not list (each name is the app's).
+  { key: 'tip',       label: 'Opened a tip',       def: 'tip_expanded — a score page or Fit Age tip opened; the payload names the page only.', test: r => r.event === 'tip_expanded' },
+  { key: 'daynav',    label: 'Moved to another day', def: 'day_nav — the day arrows on a score page; the payload names the page only.', test: r => r.event === 'day_nav' },
+  { key: 'journal',   label: 'Saved a journal entry', def: 'journal_saved — Mind’s journal wrote an entry. No payload: never the text.', test: r => r.event === 'journal_saved' },
+  { key: 'foodhealth', label: 'Asked Health for food', def: 'food_import_requested — the person asked to read meals from Apple Health.', test: r => r.event === 'food_import_requested' },
 ];
 /// For each item and each week: people who did it ÷ people active that week.
 /// One pass over the rows. With `lastDay`, a week in progress counts only its
@@ -1978,6 +2045,14 @@ const HEALTH_FOOD_CARD_ROWS = [['shown', 'Saw the card'], ['tapped', 'Bring it i
 const HOME_WEEK_ROWS = [['capsules', 'Week capsules (2.3)'], ['shown', 'Week line chart (2.2 and older)'], ['absent', 'No week on Home']];
 const HOME_MOOD_ROWS = [['shown', 'Mood card asking'], ['left', 'Checked in, card left'], ['absent', 'Not Home’s to ask (past day or flag off)']];
 const LEARN_TAB_ROWS = [['scores', 'Your scores'], ['setup', 'Get more from Axon']];
+/// 2.3.2: `learn_setup_tapped id:<setup id>`, one per tapped PENDING row (MilestoneCatalog.setupIDs).
+const SETUP_DOOR_ROWS = [['setup_health', 'Health access'], ['setup_first_sync', 'First sync'], ['setup_first_score', 'First score'],
+                         ['setup_profile', 'Profile details'], ['setup_staged_night', 'A night with sleep stages'], ['setup_widget', 'Add a widget']];
+/// `fitness_age_viewed state:<…>` (AnalyticsGates.FitnessAgeSurfaceState). `aged_out` is 2.3.2:
+/// newest reading over 182 days old, no number; on 2.3.1 and older those people say stale_reading.
+const FIT_AGE_STATE_ROWS = [['age', 'A Fit Age number'], ['building', 'Building (reading, not enough yet)'], ['one_reading', 'One reading, no median'],
+                            ['stale_reading', 'Older reading, number shown'], ['aged_out', 'Reading over 6 months old, no number (2.3.2)'],
+                            ['no_reading', 'No reading ever'], ['needs_profile', 'Health lacks birth date or sex'], ['outside_range', 'Age outside 20–79']];
 function inRange(idx, days, fn) {
   const set = new Set(days);
   for (const p of idx.list) for (const r of p.rows) if (set.has(r.day)) fn(p, r);
@@ -2010,10 +2085,12 @@ function firstOpen23(idx, days) {
 /// an older build never sends it and is left out), the AI card's ×, and Learn's tabs.
 function home23(idx, days) {
   const latest = new Map();
-  const learn = new Map(), closed = new Set();
+  const learn = new Map(), closed = new Set(), doors = new Map(), fitLatest = new Map();
   inRange(idx, days, (p, r) => {
     if (r.event === 'home_sections') { const l = latest.get(p.id); if (!l || r.ts > l.ts) latest.set(p.id, r); }
     else if (r.event === 'learn_tab') addTo(learn, typeof r.data === 'string' ? r.data : '', p.id);
+    else if (r.event === 'learn_setup_tapped') addTo(doors, tokens(r.data)['id'] || '', p.id);
+    else if (r.event === 'fitness_age_viewed' && tokens(r.data)['state']) { const l = fitLatest.get(p.id); if (!l || r.ts > l.ts) fitLatest.set(p.id, r); }
     else if (r.event === 'home_ai_tapped' && tokens(r.data)['kind'] === 'close') closed.add(p.id);
   });
   const week = new Map(), mood = new Map();
@@ -2023,8 +2100,11 @@ function home23(idx, days) {
     if (t['mood']) addTo(mood, t['mood'], id);
   }
   const reporting = latest.size, moodReporting = [...latest.values()].filter(r => !!tokens(r.data)['mood']).length;
+  const fit = new Map();
+  for (const [id, r] of fitLatest) addTo(fit, tokens(r.data)['state'], id);
   return { reporting, moodReporting, week: rowsOf(HOME_WEEK_ROWS, week), mood: rowsOf(HOME_MOOD_ROWS, mood),
-           learn: rowsOf(LEARN_TAB_ROWS, learn), closed };
+           learn: rowsOf(LEARN_TAB_ROWS, learn), closed,
+           doors: rowsOf(SETUP_DOOR_ROWS, doors), fitAge: rowsOf(FIT_AGE_STATE_ROWS, fit), fitReporting: fitLatest.size };
 }
 /// Food on 2.3: entries by where they came from (`src:`), and the one-time Apple Health
 /// food card. Entries are events (a person can log many); people are people.
@@ -2161,6 +2241,45 @@ function friendsUse(idx, days) {
     inv, acc, invites: sum(inv), accepts: sum(acc),
     race: eventGroups(idx, days, 'friends_challenge_viewed', d => payloadWord(d, 'state')),
     errors: eventGroups(idx, days, 'friends_error', d => payloadWord(d, 'step') + '/' + payloadWord(d, 'kind')),
+    ...friendsReliability(idx, days),
+  };
+}
+/// Dec 7 2026 — the friends list, and the 2.3.2 doors. Jay's phone said `friends:none`
+/// on Dec 4 and 5 while he had a friend: on 2.3.1 the list lives in memory, so a failed
+/// read prints an empty list. `dropped` reads that from the LIVE data (a reading with a
+/// friend, then a later one with none). From 2.3.2, `friends_state` gains
+/// `list:<ok|cached|failed>` (after the list call settles) and `friends_list_failed`
+/// says why (`kind:<failed|unavailable|signin>`, once a day per kind). Absent on older
+/// builds: those days are `not reported`, never counted as ok.
+const FRIENDS_LIST_STATES = ['ok', 'cached', 'failed'];
+function friendsReliability(idx, days) {
+  const set = new Set(days);
+  const list = Object.fromEntries([...FRIENDS_LIST_STATES, 'not_reported'].map(k => [k, new Set()]));
+  const dropped = new Set();
+  for (const p of idx.list) {
+    const rows = (p.rows || []).filter(r => r.event === 'friends_state' && set.has(r.day))
+      .sort((a, b) => String(a.ts || a.day).localeCompare(String(b.ts || b.day)));
+    let hadFriend = false;
+    for (const r of rows) {
+      const t = tokens(r.data);
+      if (t.friends && t.friends !== 'none') hadFriend = true;
+      else if (t.friends === 'none' && hadFriend) dropped.add(p.id);
+      if (t.step !== 'ready') continue;
+      const k = FRIENDS_LIST_STATES.includes(t.list) ? t.list : 'not_reported';
+      list[k].add(p.id + '|' + r.day);
+    }
+  }
+  const personsOf = keys => new Set([...keys].map(k => k.split('|')[0]));
+  const reported = FRIENDS_LIST_STATES.reduce((n, k) => n + list[k].size, 0);
+  return {
+    listDays: Object.fromEntries(Object.entries(list).map(([k, v]) => [k, { days: v.size, ids: personsOf(v) }])),
+    listFailedRate: rate(list.failed.size, reported),
+    dropped,
+    listFailed: eventGroups(idx, days, 'friends_list_failed', d => payloadWord(d, 'kind')),
+    compare: eventGroups(idx, days, 'friends_compare_viewed', d => payloadWord(d, 'lead') + '/' + payloadWord(d, 'fitage')),
+    codeShown: eventGroups(idx, days, 'friends_code_shown', () => 'shown'),
+    codeReset: eventGroups(idx, days, 'friends_code_reset', () => 'reset'),
+    linkOpened: eventGroups(idx, days, 'friends_link_opened', d => payloadWord(d, 'src')),
   };
 }
 
@@ -3442,8 +3561,8 @@ const TILES = [
     },
   },
   {
-    id: 'use.home23', section: 'use', title: 'Home and Learn on 2.3 — week, mood card, Learn tabs',
-    def: 'Latest home_sections per person: week (capsules = 2.3) and mood (2.3 builds only). learn_tab scores / setup; home_ai_tapped kind:close. People. 2.3+.',
+    id: 'use.home23', section: 'use', title: 'Home, Learn and Fit Age on 2.3 — week, mood card, Learn, setup doors, Fit Age',
+    def: 'Latest home_sections: week, mood. learn_tab; learn_setup_tapped id (2.3.2); home_ai_tapped close. Fit Age: latest fitness_age_viewed state per person (aged_out = 2.3.2). People.',
     natural: { days: 30 }, filters: BOTH,
     view(cx) {
       const u = needIdx(cx); if (u) return u;
@@ -3454,13 +3573,18 @@ const TILES = [
         + groupBars(tid, 'md', h.mood, SERIES[1], 'No 2.3 phone reported the mood card in this range.')
         + `<div class="mini-h">Learn, by tab opened</div>`
         + groupBars(tid, 'lt', h.learn, SERIES[2], 'Nobody opened Learn in this range.')
+        + `<div class="mini-h">Setup doors tapped in Learn (2.3.2)</div>`
+        + groupBars(tid, 'sd', h.doors, SERIES[3], 'No setup door was tapped in this range (arrives with 2.3.2).')
+        + `<div class="mini-h">What the Fit Age page showed, latest per person (${h.fitReporting} people)</div>`
+        + groupBars(tid, 'fa', h.fitAge, SERIES[4], 'Nobody opened Fit Age in this range.')
         + `<div class="gap-note">Closed Home’s AI card (×): <span${drillAttr(tid, h.closed.size ? 'ai|close' : null, 'home_ai_tapped kind:close')}><b>${h.closed.size}</b> people</span>. A phone on 2.2 or older sends no mood token and is left out of the mood rows, not counted as absent.</div>`;
     },
     table(cx) {
       const h = home23(cx.idx, cx.days);
       return { cols: [{ key: 'group', label: 'Group' }, { key: 'item', label: 'Item' }, { key: 'people', label: 'People', num: true }],
                rows: [...groupTable('Home week (latest)', 'wk', h.week), ...groupTable('Mood card (latest)', 'md', h.mood),
-                      ...groupTable('Learn tab', 'lt', h.learn),
+                      ...groupTable('Learn tab', 'lt', h.learn), ...groupTable('Setup door tapped', 'sd', h.doors),
+                      ...groupTable('Fit Age page (latest)', 'fa', h.fitAge),
                       { group: 'Home AI card', item: 'closed (×)', people: h.closed.size, _drill: h.closed.size ? 'ai|close' : null }] };
     },
     drill(key, cx) {
@@ -3470,6 +3594,8 @@ const TILES = [
       if (k === 'wk') return groupDrill(cx, h.week, v, 'Home week · ');
       if (k === 'md') return groupDrill(cx, h.mood, v, 'Mood card · ');
       if (k === 'lt') return groupDrill(cx, h.learn, v, 'Learn · ');
+      if (k === 'sd') return groupDrill(cx, h.doors, v, 'Setup door · ');
+      if (k === 'fa') return groupDrill(cx, h.fitAge, v, 'Fit Age page · ');
       return peopleTable([], 'Nothing here');
     },
   },
@@ -3656,7 +3782,7 @@ const TILES = [
   },
   {
     id: 'use.friends', section: 'use', title: 'Friends — invites → accepts → people with a friend',
-    def: 'Has a friend = latest friends_state one/few/many, of people reporting one. Invites made and accepted, by source. Race states, errors. 2.3+, behind feature.friends.',
+    def: 'Has a friend = latest friends_state one/few/many. Invites, accepts, race, errors. List health: a friend then none; list: tokens + friends_list_failed (2.3.2). 2.3.2 doors: compare, code, link.',
     natural: { days: 30 }, filters: BOTH,
     view(cx) {
       const u = needIdx(cx); if (u) return u;
@@ -3680,6 +3806,24 @@ const TILES = [
         + barRows(f.errors.map(x => ({ name: x.key, count: x.runs, persons: x.persons })), SERIES[4],
             { tileId: tid, drill: r => 'err|' + r.name, empty: 'No Friends error in this range.',
               fmt: r => `<b>${r.count}</b> · ${r.persons} people` })
+        + `<div class="mini-h">Friends list health (ready days)</div>`
+        + `<div class="kpis"><div${drillAttr(tid, f.dropped.size ? 'drop|friends' : null, 'People whose reading said a friend, then later none')}>${kpi('Friend count fell to none', f.dropped.size ? fmtInt(f.dropped.size) : '0', 'people in this range', 'A reading with a friend, then a later reading with none. On 2.3.1 a failed list read shows an empty list.')}</div>`
+        + `<div${drillAttr(tid, f.listDays.failed.days ? 'list|failed' : null, 'People with a ready day whose list read failed')}>${kpi('List read failed', rateVal(f.listFailedRate, true), rateSub(f.listFailedRate, 'ready days reporting'), 'friends_state list:failed ÷ ready days that report list: (2.3.2+). Older builds do not report.')}</div></div>`
+        + barRows(FRIENDS_LIST_STATES.concat('not_reported').map(k => ({ name: k, count: f.listDays[k].days, persons: f.listDays[k].ids.size })).filter(r => r.count), SERIES[5 % SERIES.length],
+            { tileId: tid, drill: r => 'list|' + r.name, empty: 'No ready-step reading in this range.',
+              fmt: r => `<b>${r.count}</b> person-days · ${r.persons} people` })
+        + barRows(f.listFailed.map(x => ({ name: 'why: ' + x.key, key: x.key, count: x.runs, persons: x.persons })), SERIES[4],
+            { tileId: tid, drill: r => 'lfail|' + r.key, empty: 'No friends_list_failed in this range (2.3.2+).',
+              fmt: r => `<b>${r.count}</b> · ${r.persons} people` })
+        + `<div class="mini-h">2.3.2 doors: Week score page, your code, invite links</div>`
+        + barRows([
+            ...f.compare.map(x => ({ name: 'compare ' + x.key, key: 'cmp|' + x.key, count: x.runs, persons: x.persons })),
+            ...f.codeShown.map(x => ({ name: 'code shown', key: 'code|shown', count: x.runs, persons: x.persons })),
+            ...f.codeReset.map(x => ({ name: 'code reset', key: 'code|reset', count: x.runs, persons: x.persons })),
+            ...f.linkOpened.map(x => ({ name: 'link opened via ' + x.key, key: 'link|' + x.key, count: x.runs, persons: x.persons })),
+          ], SERIES[0],
+            { tileId: tid, drill: r => r.key, empty: 'None yet: these arrive with 2.3.2.',
+              fmt: r => `<b>${r.count}</b> · ${r.persons} people` })
         + `<div class="gap-note">Of those reporting, where they stand: ${FRIENDS_STEPS.map(s => `<span${drillAttr(tid, st[s].size ? 'step|' + s : null, 'Latest reading step ' + s)}>${s.replace('_', ' ')} ${st[s].size}</span>`).join(' · ')}. No reading yet is left out, not counted as none.</div>`;
     },
     table(cx) {
@@ -3693,6 +3837,12 @@ const TILES = [
                  ...f.acc.map(x => ({ group: 'Invites accepted', item: x.key, people: x.persons, events: x.runs, _drill: 'acc|' + x.key })),
                  ...f.race.map(x => ({ group: 'Race seen', item: x.key, people: x.persons, events: x.runs, _drill: 'race|' + x.key })),
                  ...f.errors.map(x => ({ group: 'Errors', item: x.key, people: x.persons, events: x.runs, _drill: 'err|' + x.key })),
+                 { group: 'List', item: 'friend count fell to none', people: f.dropped.size, events: null, _drill: d(f.dropped.size, 'drop|friends') },
+                 ...FRIENDS_LIST_STATES.concat('not_reported').map(k => ({ group: 'List (ready days)', item: k, people: f.listDays[k].ids.size, events: f.listDays[k].days, _drill: d(f.listDays[k].days, 'list|' + k) })),
+                 ...f.listFailed.map(x => ({ group: 'List read failed', item: x.key, people: x.persons, events: x.runs, _drill: 'lfail|' + x.key })),
+                 ...f.compare.map(x => ({ group: 'Week score page', item: x.key, people: x.persons, events: x.runs, _drill: 'cmp|' + x.key })),
+                 ...f.codeShown.concat(f.codeReset).map(x => ({ group: 'Your code', item: x.key, people: x.persons, events: x.runs, _drill: 'code|' + x.key })),
+                 ...f.linkOpened.map(x => ({ group: 'Invite link opened', item: x.key, people: x.persons, events: x.runs, _drill: 'link|' + x.key })),
                ] };
     },
     drill(key, cx) {
@@ -3705,6 +3855,12 @@ const TILES = [
       if (k === 'acc') return grp(f.acc, 'Accepted an invite by');
       if (k === 'race') return grp(f.race, 'Saw the race as');
       if (k === 'err') return grp(f.errors, 'Saw the error');
+      if (k === 'drop') return peopleTable(peopleBy(cx, f.dropped), `Friend count fell to none · ${f.dropped.size} people`);
+      if (k === 'list') { const g = f.listDays[v] || { ids: new Set() }; return peopleTable(peopleBy(cx, g.ids), `Ready days with list ${v} · ${g.ids.size} people`); }
+      if (k === 'lfail') return grp(f.listFailed, 'List read failed because');
+      if (k === 'cmp') return grp(f.compare, 'Opened the Week score page, lead/fitage');
+      if (k === 'code') return grp(v === 'reset' ? f.codeReset : f.codeShown, 'Your code');
+      if (k === 'link') return grp(f.linkOpened, 'Opened an invite link via');
       return peopleTable([], 'Nothing here');
     },
   },
@@ -5392,7 +5548,7 @@ function runSelfTest() {
     // The names and tokens are the app's, verbatim (EventLogService / AnalyticsGates / FoodLogSource / OnboardingFlow).
     const named = [...new Set((String(firstOpen23) + String(home23) + String(food23)).match(/'([a-z]+_[a-z_]+)'/g).map(x => x.slice(1, -1)))].sort();
     eq('2.3: the reducers name exactly the app’s event names', named,
-       ['first_read_counter_shown', 'food_entry_added', 'health_food_card', 'home_ai_tapped', 'home_sections', 'learn_tab', 'notif_permission', 'notif_preask', 'onboarding_complete'].sort());
+       ['first_read_counter_shown', 'fitness_age_viewed', 'food_entry_added', 'health_food_card', 'home_ai_tapped', 'home_sections', 'learn_setup_tapped', 'learn_tab', 'notif_permission', 'notif_preask', 'onboarding_complete'].sort());
     eq('2.3: the vocabularies are the app’s, verbatim',
        [FIRST_READ_COUNTERS.map(x => x[0]), NOTIF_PREASK_ROWS.map(x => x[0]), FOOD_SRC_ROWS.map(x => x[0]).sort(), HEALTH_FOOD_CARD_ROWS.map(x => x[0]), HOME_WEEK_ROWS.map(x => x[0]).sort(), HOME_MOOD_ROWS.map(x => x[0]).sort(), LEARN_TAB_ROWS.map(x => x[0])],
        [['nights', 'workouts', 'steps'], ['shown', 'yes', 'not_now'], ['ai', 'pick_hour', 'pick_sheet', 'quick', 'repeat', 'search', 'shelf'], ['shown', 'tapped', 'dismissed'], ['absent', 'capsules', 'shown'], ['absent', 'left', 'shown'], ['scores', 'setup']]);
@@ -5980,6 +6136,55 @@ function runSelfTest() {
     }
   }
 
+  // ── T. Dec 7 2026 sync with 2.3.1 / 2.3.2: score pages, features, setup doors, Fit Age, Friends list ──
+  {
+    const T7 = '2026-09-20';
+    const rows = [
+      fe('a', '2026-09-15', 'view_detail', 'biorecharge', { v: '2.3.1' }), fe('a', '2026-09-15', 'view_detail', 'sleep', { v: '2.3.1' }),
+      fe('b', '2026-09-15', 'view_detail', 'strain', { v: '2.3.1' }), fe('b', '2026-09-15', 'tab_viewed', 'body', { v: '2.3.1' }),
+      fe('a', '2026-09-15', 'journal_saved', '', { v: '2.3.1' }), fe('b', '2026-09-15', 'tip_expanded', 'sleep', { v: '2.3.1' }),
+      fe('a', '2026-09-16', 'learn_setup_tapped', 'id:setup_widget', { v: '2.3.2' }), fe('b', '2026-09-16', 'learn_setup_tapped', 'id:setup_health', { v: '2.3.2' }),
+      fe('a', '2026-09-15', 'fitness_age_viewed', 'state:stale_reading|chart:months', { v: '2.3.1', ts: '2026-09-15T05:00:00Z' }),
+      fe('a', '2026-09-17', 'fitness_age_viewed', 'state:aged_out', { v: '2.3.2', ts: '2026-09-17T05:00:00Z' }),
+      fe('b', '2026-09-16', 'fitness_age_viewed', 'state:age|chart:months', { v: '2.3.1' }),
+      // Friends: c had a friend, then none (the 2.3.1 memory-only list); d reports list: on 2.3.2.
+      fe('c', '2026-09-15', 'friends_state', 'step:ready|friends:one|sharing:on', { v: '2.3.1', ts: '2026-09-15T05:00:00Z' }),
+      fe('c', '2026-09-16', 'friends_state', 'step:ready|friends:none|sharing:on', { v: '2.3.1', ts: '2026-09-16T05:00:00Z' }),
+      fe('d', '2026-09-15', 'friends_state', 'step:ready|friends:one|sharing:on|list:ok', { v: '2.3.2', ts: '2026-09-15T05:00:00Z' }),
+      fe('d', '2026-09-16', 'friends_state', 'step:ready|friends:one|sharing:on|list:failed', { v: '2.3.2', ts: '2026-09-16T05:00:00Z' }),
+      fe('d', '2026-09-16', 'friends_list_failed', 'kind:unavailable', { v: '2.3.2' }),
+      fe('d', '2026-09-16', 'friends_compare_viewed', 'lead:you|fitage:both', { v: '2.3.2' }),
+      fe('d', '2026-09-16', 'friends_code_shown', '', { v: '2.3.2' }), fe('d', '2026-09-17', 'friends_link_opened', 'src:universal', { v: '2.3.2' }),
+    ];
+    const ix = buildIndex(rows, [], T7);
+    const days = dayList('2026-09-14', '2026-09-19');
+    const sc = screenItems(ix);
+    eq('dec7: the score pages are rows of the screens grid, by name, reading view_detail',
+       sc.filter(x => x.key.startsWith('page:')).map(x => x.label), ['Readiness page', 'Sleep page', 'Strain page']);
+    ok('dec7: a page row counts only its own view_detail', (() => { const i = sc.find(x => x.key === 'page:sleep'); return i.test({ event: 'view_detail', data: 'sleep' }) && !i.test({ event: 'view_detail', data: 'strain' }) && !i.test({ event: 'tab_viewed', data: 'sleep' }); })());
+    ok('dec7: the features grid lists tips, day arrows, journal and food from Health by the app’s names',
+       ['tip_expanded', 'day_nav', 'journal_saved', 'food_import_requested'].every(e => FEATURE_ITEMS.some(it => it.test({ event: e, data: '' }))));
+    const h = home23(ix, days);
+    eq('dec7: setup doors by id (2.3.2), people', h.doors.filter(x => x.ids.size).map(x => x.key), ['setup_health', 'setup_widget']);
+    eq('dec7: the setup ids are the app’s (MilestoneCatalog.setupIDs)', SETUP_DOOR_ROWS.map(x => x[0]),
+       ['setup_health', 'setup_first_sync', 'setup_first_score', 'setup_profile', 'setup_staged_night', 'setup_widget']);
+    eq('dec7: Fit Age reads each person’s LATEST state; aged_out is its own row', h.fitAge.filter(x => x.ids.size).map(x => [x.key, x.ids.size]), [['age', 1], ['aged_out', 1]]);
+    eq('dec7: the Fit Age states are the app’s (FitnessAgeSurfaceState)', FIT_AGE_STATE_ROWS.map(x => x[0]).sort(),
+       ['age', 'aged_out', 'building', 'needs_profile', 'no_reading', 'one_reading', 'outside_range', 'stale_reading']);
+    const f = friendsUse(ix, days);
+    eq('dec7: a friend then none is counted (the 2.3.1 list bug); a steady friend is not', [...f.dropped], ['c']);
+    eq('dec7: ready days by list: token; older builds are not_reported, never ok',
+       ['ok', 'cached', 'failed', 'not_reported'].map(k => f.listDays[k].days), [1, 0, 1, 2]);
+    eq('dec7: the failed share is of days that report list:', [f.listFailedRate.num, f.listFailedRate.n], [1, 2]);
+    eq('dec7: friends_list_failed by kind; compare by lead/fitage; code; link by src',
+       [f.listFailed.map(x => x.key), f.compare.map(x => x.key), f.codeShown.length, f.linkOpened.map(x => x.key)],
+       [['unavailable'], ['you/both'], 1, ['universal']]);
+    const ft = TILES.find(t => t.id === 'use.friends'), cx7 = { idx: ix, days };
+    ok('dec7: the Friends tile draws list health and the 2.3.2 doors, and drills them',
+       /Friend count fell to none/.test(ft.view.call(ft, cx7)) && /2\.3\.2 doors/.test(ft.view.call(ft, cx7))
+       && /1 people/.test(ft.drill('drop|friends', cx7).title || JSON.stringify(ft.drill('drop|friends', cx7))));
+  }
+
   // ── S. Disk IO: keyset pages, one full fleet read, 30-day logs ──────────
   {
     const ts = '2026-11-30T11:38:00.123456+00:00', id = 'abc';
@@ -5991,7 +6196,31 @@ function runSelfTest() {
        `or=(ts.lt.${pgVal(ts)},and(ts.eq.${pgVal(ts)},id.lt.${pgVal(id)}))`);
     const q2 = pageQuery('id,created_at', 'created_at.desc,id.desc', 'level=eq.info&', { ts: '2026-11-01T00:00:00Z', id: 'u1' }, 1000);
     ok('keyset: app_logs walks created_at then id, and the query never skips rows',
-       q2.startsWith('select=id,created_at&level=eq.info&or=(created_at.lt.') && q2.includes(',id.lt.') && q2.endsWith('&order=created_at.desc,id.desc&limit=1000') && !new RegExp('off' + 'set=').test(q2));
+       q2.startsWith('select=id,created_at&level=eq.info&created_at=lte.') && q2.includes('&or=(created_at.lt.') && q2.includes(',id.lt.') && q2.endsWith('&order=created_at.desc,id.desc&limit=1000') && !new RegExp('off' + 'set=').test(q2));
+    // Load discipline (Dec 7 2026): every later page carries an index range at the cursor.
+    const q3 = pageQuery('id,ts', 'ts.desc,id.desc', '', { ts, id }, 1000);
+    ok('load: a later page starts the index walk at the cursor (ts <= cursor), not at the newest row',
+       q3.includes(`ts=lte.${pgVal(ts)}&`) && q3.indexOf('ts=lte.') < q3.indexOf('or=('));
+    ok('load: at most two reads at once', READ_POOL <= 2 && /inPool\(/.test(String(fetchAllOnce)) && !/Promise\.all\(\[/.test(String(fetchAllOnce)));
+    eq('load: the timed refresh backs off 10 → 20 → 40 → 60 → 60 minutes after server errors',
+       [0, 1, 2, 3, 4, 5].map(backoffMins), [0, 10, 20, 40, 60, 60]);
+    ok('load: a 500, a timeout or no answer is server trouble; a 401, 403 or 404 is not',
+       [500, 504, 408, 429, undefined].every(st => isServerTrouble({ status: st })) && [401, 403, 404].every(st => !isServerTrouble({ status: st })));
+    {
+      const keep = { a: accessToken, l: lastFetchAt, b: backoffUntil, r: fetchRunning };
+      accessToken = 'x'; fetchRunning = null; lastFetchAt = 0; backoffUntil = 0;
+      const now = 10 * 60 * 60 * 1000;
+      ok('load: a timed refresh is due after 10 minutes', timedRefreshDue(now));
+      lastFetchAt = now - 3 * 60 * 1000;
+      ok('load: not 3 minutes after the last read', !timedRefreshDue(now));
+      lastFetchAt = 0; backoffUntil = now + 60000;
+      ok('load: not inside a back-off', !timedRefreshDue(now));
+      backoffUntil = 0; fetchRunning = Promise.resolve();
+      ok('load: not while a read is still running', !timedRefreshDue(now));
+      accessToken = keep.a; lastFetchAt = keep.l; backoffUntil = keep.b; fetchRunning = keep.r;
+    }
+    ok('auth: one token refresh at a time, every caller shares it',
+       /refreshInFlight/.test(String(refreshSession)) && /refreshSessionOnce/.test(String(refreshSession)));
     const lit = pgVal(ts);
     ok('keyset: a timestamp is quoted and its plus is not a space',
        lit === encodeURIComponent('"' + ts + '"') && lit.includes('%2B') && !lit.includes('+'));
@@ -6025,7 +6254,7 @@ function runSelfTest() {
        ).map(r => r.id + ':' + (r.event || '')),
        ['a:new', 'c:', 'b:']);
     ok('fetch: fleet goes through the read filter, and nothing here polls the events table',
-       /fleetReadFilter\(/.test(String(fetchFleet)) && !/'events'/.test(String(fetchAll)));
+       /fleetReadFilter\(/.test(String(fetchFleet)) && !/'events'/.test(String(fetchAllOnce)));
   }
 
   const fails = R.filter(r => !r.pass);
@@ -6059,7 +6288,9 @@ function runSelfTest() {
   document.addEventListener('keydown', onKey);
   window.addEventListener('hashchange', () => { F = parseHash(location.hash); if (D.fleet !== null || D.demo) render(); });
   if (q.has('demo')) { loadDemo({ stale: q.has('stale'), empty: q.has('empty') }); return; }
-  setInterval(() => { if (accessToken) fetchAll(); }, REFRESH_MINS * 60 * 1000);
+  // Ticks every minute; `timedRefreshDue` decides (hidden tab, back-off, 10-minute spacing).
+  setInterval(() => { if (timedRefreshDue(Date.now())) fetchAll(); }, 60 * 1000);
+  document.addEventListener('visibilitychange', () => { if (timedRefreshDue(Date.now())) fetchAll(); });
 })();
 </script>
 </body>
