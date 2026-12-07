@@ -1,6 +1,6 @@
 # Privacy Policy — Axon
 
-*Last updated: October 12, 2026*
+*Last updated: December 7, 2026*
 
 ## Overview
 
@@ -68,7 +68,29 @@ In **Profile → Connections** there is a switch: **"Connect Axon to my AI assis
 - **Logging for you (on by default, can be switched off):** your assistant can ask Axon to log a mood check-in, a meal or a nap. The request waits on our backend until your phone next updates, where the app applies it with the same rules as an entry you make by hand, or declines it with a reason the assistant can read. Requests are deleted with the copy.
 - **Turning it off** ends the key and deletes the whole copy, every request your assistant made (applied or not) and the key records, in one step. If your phone is offline at that moment, it stops sharing at once and the deletion runs the next time it reaches our backend. **Erase / Delete Account** (section 5) deletes all of it too; if that cannot reach our backend, this iPhone keeps the connection ID (in its Keychain) and completes the deletion the next time it can.
 - **If your phone stops updating it:** a connection that has not been updated from your phone for **45 days** ends by itself — the key stops working and the copy, the requests and the key records are deleted. A weekly check removes any that no assistant asked for in the meantime.
+- **Signing in from an assistant (from 2.2):** if you add Axon to an assistant that signs in (for example claude.ai), the app shows you a one-time code; typing it on Axon's sign-in page lets that assistant use your connection the same way a key does. We keep the assistant's name, when it signed in and was last used, and one-way hashes of its access, never the codes or tokens themselves. Turning the connection off ends every sign-in; so does 45 days without an update from your phone.
 - We keep only a daily count of how many reads and writes each connection made (under a one-way hash of the connection ID, with no health values), to protect the service from abuse and to know how many people use the feature.
+
+## 3b. Opt-in: Friends (from 2.3, off until you set it up)
+
+**Friends** lets you race people you invite. From 2.3.2 the race is the **Week score** (Monday to Sunday, out of 100, built from your Move, Sleep, Recovery and Mind scores for the week); in 2.3 and 2.3.1 it was the most workouts this week. Nothing in this section happens until you open Friends, sign in with Apple and pick a name. There is no search, no contact matching and no public profile: two people become friends only when one shares their code (as a link, a QR code or the 6 letters themselves) and the other enters it.
+
+- **What leaves your phone:** the **name you type** (1 to 20 letters) and the **colour** you pick, and, while **Share my card** is on (it starts on), your **card**, worked out on your phone. The card holds exactly:
+  - your **Fit Age** (in years) and how much it changed **this month**;
+  - your **workouts this week** (a count);
+  - your **average sleep hours** over the last 7 nights (only when at least 3 nights are on record);
+  - today's **Readiness** score and its word (for example "Steady");
+  - *(from 2.3.2)* this week's **Week score** and its four parts: your **Move**, **Sleep**, **Recovery** and **Mind** scores for the week (each 0 to 100);
+  - *(from 2.3.2)* your **exercise minutes this week**, your **average steps a day** this week, and **how many days you checked in** this week (a count from 0 to 7; never what you checked in, and never a journal entry);
+  - when the card was last updated.
+  A value your phone does not have is sent as empty and your friends see "—", never a made-up number.
+- **What never leaves:** raw Apple Health samples, any score or reading not listed above, your mood or what you wrote in a check-in, your journal, your calendar, your location, your email, and your Apple identifier. Friends never see your Apple identifier; they see you under a random friend ID that means nothing outside Friends.
+- **Who can see it:** only people you are friends with (at most 10), and your card only while your sharing is on. They see your name, colour and card. Nobody else, and no one can look you up.
+- **Under what identity:** your **Apple sign-in identifier**, held on our backend (Supabase, on AWS). *(From 2.3.2)* you have **one permanent friend code** (6 letters), kept on our backend with your Friends profile so a friend can enter it at any time; **Get a new code** replaces it and the old one stops working at once (friends you already have stay). The one-time invite codes of 2.3 and 2.3.1 are stored only as a one-way hash, work once and expire after 7 days. We keep a daily count of codes accepted and wrong codes tried per person, to stop guessing.
+- **Friend links** *(from 2.3.2)* look like `fyna.in/f/ABC123`. On an iPhone with Axon they open the app directly. In a browser they open a plain page on fyna.in (hosted by Vercel) that shows the code and the App Store link; the page makes no request of its own, stores nothing and carries no tracker. Like any website host, Vercel sees the request itself (your IP address and the address you opened, which includes the code).
+- **Sharing a score card** *(from 2.3.2)*: the picture you share from Axon can carry your name and your friend code. It is made on your phone and goes only where you send it; a switch on the share sheet takes your name off.
+- **Turning sharing off** deletes your card from our backend at once; your friends see "Paused". **Unfriending** someone removes the pair for both of you. **Signing out** keeps your Friends on our backend for when you sign back in; this phone forgets them.
+- **Erase / Delete Account** (section 5) deletes your Friends profile, card, friendships, open invites and counters.
 
 ## 4. In-app feedback, and its optional diagnostics
 
@@ -87,6 +109,7 @@ In **Profile → Connections** there is a switch: **"Connect Axon to my AI assis
 - all server rows tied to your account — profile (including email), usage events, feedback, logs — and any contributed health data under your device's contribution ID.
 - any feedback this iPhone sent without an account, with its diagnostics, found by the per-install identifier (section 4).
 - *(from 2.1)* everything held for **Connect Axon to my AI assistant** (section 3a) — the copy, the key records and any pending requests.
+- *(from 2.3)* everything held for **Friends** (section 3b) — your name and colour, your card, your friend code, your friendships, open invites and counters.
 
 Deletion is executed by a dedicated server-side function; it is not reversible. You can also email us (below) for deletion.
 
@@ -94,7 +117,8 @@ Deletion is executed by a dedicated server-side function; it is not reversible. 
 
 | Service | What it receives | What it never receives |
 |---|---|---|
-| **Supabase** (supabase.com, on AWS) | Account profile, usage events (keyed by your Apple identifier when you are signed in, by the random per-install identifier when you are not), feedback (likewise), opt-in contributions, opt-in diagnostics; *(from 2.1)* while you keep it on, the copy for your AI assistant (section 3a), under its own random connection ID | Health values outside the opt-ins; journal entries; your calendar; device context or a session identifier on the anonymous usage records |
+| **Supabase** (supabase.com, on AWS) | Account profile, usage events (keyed by your Apple identifier when you are signed in, by the random per-install identifier when you are not), feedback (likewise), opt-in contributions, opt-in diagnostics; *(from 2.1)* while you keep it on, the copy for your AI assistant (section 3a), under its own random connection ID; *(from 2.3)* if you use Friends, your Friends name, colour and card (section 3b); *(from 2.3.2)* your permanent friend code | Health values outside the opt-ins; journal entries; your calendar; device context or a session identifier on the anonymous usage records |
+| **Vercel** (vercel.com) *(from 2.3.2)* | Only when someone opens a friend link in a browser: the request for the page (IP address and the link, which includes the friend code) | Anything from the app; any health value |
 | **PostHog** (posthog.com, US Cloud) | Usage events + device context — keyed by an anonymous per-device identifier until you sign in, by your Apple sign-in identifier after | Any health value; your email or name; journal entries |
 
 We do not sell, trade, or rent your personal information. We do not use your data for advertising. No other third parties receive your data.
