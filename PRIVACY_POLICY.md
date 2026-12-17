@@ -1,6 +1,6 @@
 # Privacy Policy — Axon
 
-*Last updated: December 7, 2026*
+*Last updated: December 14, 2026*
 
 ## Overview
 
@@ -76,12 +76,14 @@ In **Profile → Connections** there is a switch: **"Connect Axon to my AI assis
 **Friends** lets you race people you invite. From 2.3.2 the race is the **Week score** (Monday to Sunday, out of 100, built from your Move, Sleep, Recovery and Mind scores for the week); in 2.3 and 2.3.1 it was the most workouts this week. Nothing in this section happens until you open Friends, sign in with Apple and pick a name. There is no search, no contact matching and no public profile: two people become friends only when one shares their code (as a link, a QR code or the 6 letters themselves) and the other enters it.
 
 - **What leaves your phone:** the **name you type** (1 to 20 letters) and the **colour** you pick, and, while **Share my card** is on (it starts on), your **card**, worked out on your phone. The card holds exactly:
-  - your **Fit Age** (in years) and how much it changed **this month**;
+  - *(2.3 to 2.3.2 only)* your **Fit Age** (in years) and how much it changed **this month**. From 2.3.3 your Fit Age is **not shared**: the app sends it as empty, your friends never see it, and our backend keeps none, even one an older version sends;
   - your **workouts this week** (a count);
-  - your **average sleep hours** over the last 7 nights (only when at least 3 nights are on record);
-  - today's **Readiness** score and its word (for example "Steady");
+  - your **average sleep hours** a night: over the last 7 nights in 2.3 to 2.3.2 (only when at least 3 nights are on record); *(from 2.3.3)* over this week's nights so far, Monday to today;
+  - *(2.3 to 2.3.2 only)* today's **Readiness** score and its word (for example "Steady"). From 2.3.3 your Readiness is **not shared**: the app sends it as empty, and your friends never see it;
   - *(from 2.3.2)* this week's **Week score** and its four parts: your **Move**, **Sleep**, **Recovery** and **Mind** scores for the week (each 0 to 100);
   - *(from 2.3.2)* your **exercise minutes this week**, your **average steps a day** this week, and **how many days you checked in** this week (a count from 0 to 7; never what you checked in, and never a journal entry);
+  - *(from 2.3.3)* how your **HRV** and your **resting heart rate** compare with **your own normal** this week: two numbers, the average difference over the days that had a reading (HRV as a percentage above or below your normal, resting heart rate in beats per minute above or below it). They explain your Recovery score; they are not your readings themselves, and a week with no reading sends nothing;
+  - *(from 2.3.3)* the same numbers for **today**, so you and a friend can compare today as well as the week: the date they describe, your **Today score** and its four parts (Move, Sleep, Recovery and Mind, each 0 to 100), today's exercise minutes, steps and workouts, last night's sleep hours, whether you checked in today (yes or no; never what you checked in), and how today's HRV and resting heart rate compare with your own normal;
   - when the card was last updated.
   A value your phone does not have is sent as empty and your friends see "—", never a made-up number.
 - **What never leaves:** raw Apple Health samples, any score or reading not listed above, your mood or what you wrote in a check-in, your journal, your calendar, your location, your email, and your Apple identifier. Friends never see your Apple identifier; they see you under a random friend ID that means nothing outside Friends.
