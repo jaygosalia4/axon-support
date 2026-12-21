@@ -1,6 +1,6 @@
 # Privacy Policy — Axon
 
-*Last updated: December 14, 2026*
+*Last updated: December 21, 2026*
 
 ## Overview
 
