@@ -84,15 +84,19 @@ In **Profile → Connections** there is a switch: **"Connect Axon to my AI assis
   - *(from 2.3.2)* your **exercise minutes this week**, your **average steps a day** this week, and **how many days you checked in** this week (a count from 0 to 7; never what you checked in, and never a journal entry);
   - *(from 2.3.3)* how your **HRV** and your **resting heart rate** compare with **your own normal** this week: two numbers, the average difference over the days that had a reading (HRV as a percentage above or below your normal, resting heart rate in beats per minute above or below it). They explain your Recovery score; they are not your readings themselves, and a week with no reading sends nothing;
   - *(from 2.3.3)* the same numbers for **today**, so you and a friend can compare today as well as the week: the date they describe, your **Today score** and its four parts (Move, Sleep, Recovery and Mind, each 0 to 100), today's exercise minutes, steps and workouts, last night's sleep hours, whether you checked in today (yes or no; never what you checked in), and how today's HRV and resting heart rate compare with your own normal;
+  - *(from 2.3.4)* your **active calories**: a day average this week and today's so far (the energy Apple Health counts as active, in kilocalories). They are shown, never scored;
+  - *(from 2.3.4)* your **Mind average when checked in**: the average of your Mind scores this week on the days you checked in (0 to 100; never what you checked in);
+  - *(from 2.3.4)* which **version of the card** your Axon sends (a number), so a friend's app can say when yours needs an update instead of showing blanks;
   - when the card was last updated.
   A value your phone does not have is sent as empty and your friends see "—", never a made-up number.
+- **Past weeks** *(from 2.3.4)*: so you and a friend can see who won each week, your phone also sends each of your **finished weeks** (Monday to Sunday) since your first friendship, up to the last 26: the week's date, its **Week score** and its four parts (Move, Sleep, Recovery and Mind, each 0 to 100). Nothing else about the week. A friend sees only your weeks from the week you became friends onwards, and only while your sharing is on. Our backend also keeps when each week was last sent. A finished week can be corrected until the Wednesday after it ends; after that, what is stored stays as it was. Turning sharing off deletes your past weeks from our backend too; if you turn it back on, your phone works them out again from the scores it holds then and sends them.
 - **What never leaves:** raw Apple Health samples, any score or reading not listed above, your mood or what you wrote in a check-in, your journal, your calendar, your location, your email, and your Apple identifier. Friends never see your Apple identifier; they see you under a random friend ID that means nothing outside Friends.
 - **Who can see it:** only people you are friends with (at most 10), and your card only while your sharing is on. They see your name, colour and card. Nobody else, and no one can look you up.
 - **Under what identity:** your **Apple sign-in identifier**, held on our backend (Supabase, on AWS). *(From 2.3.2)* you have **one permanent friend code** (6 letters), kept on our backend with your Friends profile so a friend can enter it at any time; **Get a new code** replaces it and the old one stops working at once (friends you already have stay). The one-time invite codes of 2.3 and 2.3.1 are stored only as a one-way hash, work once and expire after 7 days. We keep a daily count of codes accepted and wrong codes tried per person, to stop guessing.
 - **Friend links** *(from 2.3.2)* look like `fyna.in/f/ABC123`. On an iPhone with Axon they open the app directly. In a browser they open a plain page on fyna.in (hosted by Vercel) that shows the code and the App Store link; the page makes no request of its own, stores nothing and carries no tracker. Like any website host, Vercel sees the request itself (your IP address and the address you opened, which includes the code).
 - **Sharing a score card** *(from 2.3.2)*: the picture you share from Axon can carry your name and your friend code. It is made on your phone and goes only where you send it; a switch on the share sheet takes your name off.
 - **Turning sharing off** deletes your card from our backend at once; your friends see "Paused". **Unfriending** someone removes the pair for both of you. **Signing out** keeps your Friends on our backend for when you sign back in; this phone forgets them.
-- **Erase / Delete Account** (section 5) deletes your Friends profile, card, friendships, open invites and counters.
+- **Erase / Delete Account** (section 5) deletes your Friends profile, card, past weeks, friendships, open invites and counters.
 
 ## 4. In-app feedback, and its optional diagnostics
 
@@ -111,7 +115,7 @@ In **Profile → Connections** there is a switch: **"Connect Axon to my AI assis
 - all server rows tied to your account — profile (including email), usage events, feedback, logs — and any contributed health data under your device's contribution ID.
 - any feedback this iPhone sent without an account, with its diagnostics, found by the per-install identifier (section 4).
 - *(from 2.1)* everything held for **Connect Axon to my AI assistant** (section 3a) — the copy, the key records and any pending requests.
-- *(from 2.3)* everything held for **Friends** (section 3b) — your name and colour, your card, your friend code, your friendships, open invites and counters.
+- *(from 2.3)* everything held for **Friends** (section 3b) — your name and colour, your card, *(from 2.3.4)* your past weeks, your friend code, your friendships, open invites and counters.
 
 Deletion is executed by a dedicated server-side function; it is not reversible. You can also email us (below) for deletion.
 
