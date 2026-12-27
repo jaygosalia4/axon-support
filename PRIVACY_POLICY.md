@@ -38,6 +38,8 @@ While you are not signed in, these events are keyed by an anonymous identifier g
 
 We use this to understand which features are used and to fix problems. PostHog is configured without session recording and without autocapture.
 
+**Your network address.** Like any online service, the two services above see the network (IP) address each request comes from. **PostHog** keeps it with each usage event, together with the approximate place it points to (country and usually city), so we can see which countries Axon is used in. This is not your phone's location: Axon never asks for that. **Our backend (Supabase)** uses the address to stop abuse. To stop one source from flooding it with fake data, we count certain requests per address, such as records saved or an assistant connected. For this our database keeps only a one-way code made from the address with a secret value, and the count, never the address itself. The code is not stored with your account, your random identifiers or any health value, we use it for nothing else, and it is not in our safety copies (section 5). Old codes are deleted automatically, most of them after about a day.
+
 ## 3. Opt-in: anonymized health-data contribution (off by default)
 
 In **Profile → Privacy** there is a toggle: **"Contribute anonymized health data."** It is **off by default**.
@@ -125,9 +127,9 @@ Deletion is executed by a dedicated server-side function; it is not reversible. 
 
 | Service | What it receives | What it never receives |
 |---|---|---|
-| **Supabase** (supabase.com, on AWS) | Account profile, usage events (keyed by your Apple identifier when you are signed in, by the random per-install identifier when you are not), feedback (likewise), opt-in contributions, opt-in diagnostics; *(from 2.1)* while you keep it on, the copy for your AI assistant (section 3a), under its own random connection ID; *(from 2.3)* if you use Friends, your Friends name, colour and card (section 3b); *(from 2.3.2)* your permanent friend code | Health values outside the opt-ins; journal entries; your calendar; device context or a session identifier on the anonymous usage records |
+| **Supabase** (supabase.com, on AWS) | Account profile, usage events (keyed by your Apple identifier when you are signed in, by the random per-install identifier when you are not), feedback (likewise), opt-in contributions, opt-in diagnostics; *(from 2.1)* while you keep it on, the copy for your AI assistant (section 3a), under its own random connection ID; *(from 2.3)* if you use Friends, your Friends name, colour and card (section 3b); *(from 2.3.2)* your permanent friend code; the network (IP) address of each request (section 2) | Health values outside the opt-ins; journal entries; your calendar; device context or a session identifier on the anonymous usage records |
 | **Vercel** (vercel.com) *(from 2.3.2)* | Only when someone opens a friend link in a browser: the request for the page (IP address and the link, which includes the friend code) | Anything from the app; any health value |
-| **PostHog** (posthog.com, US Cloud) | Usage events + device context — keyed by an anonymous per-device identifier until you sign in, by your Apple sign-in identifier after | Any health value; your email or name; journal entries |
+| **PostHog** (posthog.com, US Cloud) | Usage events + device context, the network (IP) address and the approximate place it points to (section 2) — keyed by an anonymous per-device identifier until you sign in, by your Apple sign-in identifier after | Any health value; your email or name; journal entries |
 | **Apple iCloud** (icloud.com) | Our encrypted safety copies of the database (section 5) | The key that opens them |
 
 We do not sell, trade, or rent your personal information. We do not use your data for advertising. No other third parties receive your data.
