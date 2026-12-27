@@ -1,6 +1,6 @@
 # Privacy Policy — Axon
 
-*Last updated: December 21, 2026*
+*Last updated: December 27, 2026*
 
 ## Overview
 
@@ -119,6 +119,8 @@ In **Profile → Connections** there is a switch: **"Connect Axon to my AI assis
 
 Deletion is executed by a dedicated server-side function; it is not reversible. You can also email us (below) for deletion.
 
+**Our safety copies.** Once a day we make one encrypted copy of our database, so that a fault cannot lose everyone's data. A copy made before you delete still holds your rows until it is replaced: we keep the newest seven copies, delete an older one each time a new one is made, and iCloud keeps a deleted file for up to 30 more days. We open a copy only to check that it works or to repair the database. The copy for your AI assistant (section 3a) and app logs are never in them.
+
 ## 6. Third parties
 
 | Service | What it receives | What it never receives |
@@ -126,6 +128,7 @@ Deletion is executed by a dedicated server-side function; it is not reversible. 
 | **Supabase** (supabase.com, on AWS) | Account profile, usage events (keyed by your Apple identifier when you are signed in, by the random per-install identifier when you are not), feedback (likewise), opt-in contributions, opt-in diagnostics; *(from 2.1)* while you keep it on, the copy for your AI assistant (section 3a), under its own random connection ID; *(from 2.3)* if you use Friends, your Friends name, colour and card (section 3b); *(from 2.3.2)* your permanent friend code | Health values outside the opt-ins; journal entries; your calendar; device context or a session identifier on the anonymous usage records |
 | **Vercel** (vercel.com) *(from 2.3.2)* | Only when someone opens a friend link in a browser: the request for the page (IP address and the link, which includes the friend code) | Anything from the app; any health value |
 | **PostHog** (posthog.com, US Cloud) | Usage events + device context — keyed by an anonymous per-device identifier until you sign in, by your Apple sign-in identifier after | Any health value; your email or name; journal entries |
+| **Apple iCloud** (icloud.com) | Our encrypted safety copies of the database (section 5) | The key that opens them |
 
 We do not sell, trade, or rent your personal information. We do not use your data for advertising. No other third parties receive your data.
 
