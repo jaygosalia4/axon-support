@@ -1,6 +1,6 @@
 # Privacy Policy — Axon
 
-*Last updated: December 27, 2026*
+*Last updated: December 28, 2026*
 
 ## Overview
 
@@ -26,7 +26,7 @@ Axon ("the app", "we", "us") is a health app for iPhone that reads Apple Health 
 
 **From every install, whether or not you sign in**, the following non-health data goes to our product-analytics service (PostHog, US Cloud):
 
-- **Usage events:** which screens you view, which controls you use, session length, and device context (app version, OS version, device model, timezone). These events carry **no health values** — a check-in event records that you answered, never what you answered. This is an enforced engineering rule, not a preference.
+- **Usage events:** which screens you view, which controls you use, session length, and device context (app version, OS version, device model, timezone). These events carry **no health values** — a check-in event records that you answered, never what you answered. *(From 2.3.6, only while goals are on)* a goal event records that a goal was done and your level, never what you were aiming for or what was measured. This is an enforced engineering rule, not a preference.
 - **Install-level events:** that the app was opened for the first time, whether you were shown the sign-in option and from where, whether you tapped Sign in with Apple and the outcome (signed in / cancelled / did not complete — never the reason text), and once a day whether the app is being used anonymously or signed in.
 
 While you are not signed in, these events are keyed by an anonymous identifier generated on your device by the analytics SDK — no account, no name, no email. The same non-health usage events are also written to our backend (Supabase, hosted on AWS) under a separate **random per-install identifier** generated on your device. That identifier is written only to records that carry no account and is never stored alongside your Apple identifier; these usage records carry no health values, no device context and no session identifier — only the event, the app version it came from, and that identifier. We use this to understand how many people who download the app reach their first score, and how many choose to sign in. The same identifier is attached to feedback you send without an account (section 4).
@@ -87,6 +87,7 @@ In **Profile → Connections** there is a switch: **"Connect Axon to my AI assis
   - *(from 2.3.4)* your **active calories**: a day average this week and today's so far (the energy Apple Health counts as active, in kilocalories). They are shown, never scored;
   - *(from 2.3.4)* your **Mind average when checked in**: the average of your Mind scores this week on the days you checked in (0 to 100; never what you checked in);
   - *(from 2.3.4)* which **version of the card** your Axon sends (a number), so a friend's app can say when yours needs an update instead of showing blanks;
+  - *(from 2.3.6, only while goals are on)* your **level** (1 to 100), which counts the daily goals you have done in Axon. Never which goals they were, what you were aiming for, or what you missed. Switch goals off and your level leaves your card;
   - when the card was last updated.
   A value your phone does not have is sent as empty and your friends see "—", never a made-up number.
 - **Past weeks** *(from 2.3.4)*: so you and a friend can see who won each week, your phone also sends each of your **finished weeks** (Monday to Sunday) since your first friendship, up to the last 26: the week's date, its **Week score** and its four parts (Move, Sleep, Recovery and Mind, each 0 to 100). Nothing else about the week. A friend sees only your weeks from the week you became friends onwards, and only while your sharing is on. Our backend also keeps when each week was last sent. A finished week can be corrected until the Wednesday after it ends; after that, what is stored stays as it was. Turning sharing off deletes your past weeks from our backend too; if you turn it back on, your phone works them out again from the scores it holds then and sends them.
