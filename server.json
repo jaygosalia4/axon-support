@@ -1,0 +1,13 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.jaygosalia4/axon",
+  "description": "Axon health scores (recovery, sleep, strain) and meal logging from Apple Watch for AI assistants",
+  "version": "2.3.3",
+  "websiteUrl": "https://jaygosalia4.github.io/axon-support/ai/",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://qnpnvdainbakygnnktrn.supabase.co/functions/v1/ai/mcp"
+    }
+  ]
+}
