@@ -572,6 +572,8 @@ def main():
                 fail("signin/signin.js", f"uses {why} ({banned})")
         if "window.top !== window.self" not in js:
             fail("signin/signin.js", "lost its frame check")
+        if "axdemo_" in signin.raw + js:
+            fail("signin", "the demo password must never be on the site: it goes only in the directories' review notes")
 
     # --- the Friends invite page: the code rides in the fragment, so nothing else may run on it
     invite = pages.get("f/index.html")
