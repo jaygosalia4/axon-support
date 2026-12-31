@@ -29,3 +29,6 @@ the web); fair "who should NOT pick Axon" section on comparisons; store links ca
 attributes the download. Validate with `python3 scripts/validate_site.py` (stdlib only; h1/title/description/canonical/Smart App Banner/
 JSON-LD FAQPage+Article/dates/related links/word count/banned words/sitemap) before pushing — it must print PASS. Strategy owner: the marketing
 worktree's `marketing/SOCIAL.md`; GTM: J Brain `outputs/2026-09-11-axon-gtm-v1.md`.
+
+## AI setup page: "Listed in" (visible since 2026-12-31)
+`ai/` links to Axon's Glama page, https://glama.ai/mcp/connectors/io.github.jaygosalia4/axon (the MCP Registry import, published Dec 30). Glama's older `co.supabase.…/axon` page says that one replaces it, so never link the older one. The awesome-remote-mcp-servers PR needs this link to stay. Add another directory only once its real page is live.
