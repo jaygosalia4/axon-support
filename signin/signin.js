@@ -2,7 +2,7 @@
 // sign-in handle from the URL FRAGMENT (no server ever receives a fragment), asks Axon's
 // server who is signing in, then either hands the handle to the Axon app ("Open Axon": the
 // person taps Allow there, and this page asks every few seconds until it is approved) or
-// sends a typed one-time code — and follows the answer back to the assistant. Only this page,
+// sends a typed one-time code (or, from a directory's reviewer, the demo password) — and follows the answer back to the assistant. Only this page,
 // never the app, receives the code that finishes the sign-in. No cookies, no storage, no
 // analytics, no third-party script.
 (function () {
@@ -68,6 +68,9 @@
       : "wants to read your Axon scores and daily summaries.";
     $("where").textContent = b.return_to;
     $("back-to").textContent = b.verified ? b.client : "the program";
+    // The app shows its code under "Claude"; the same code signs in any verified assistant.
+    $("any-ai").hidden = !b.verified || b.client === "Claude";
+    $("any-ai-name").textContent = b.client || "";
     $("unverified").hidden = !!b.verified;
     $("own").hidden = !b.verified;
     deadline = Date.now() + Math.max(0, b.expires_in || 0) * 1000;
@@ -135,37 +138,39 @@
     if (document.visibilityState === "visible" && polling) poll();
   });
 
-  $("code-form").addEventListener("submit", function (ev) {
-    ev.preventDefault();
-    var code = $("code").value.trim();
-    var err = $("error");
-    err.hidden = true;
-    if (!code) {
-      err.textContent = "Type the code Axon shows you.";
-      err.hidden = false;
-      return;
-    }
-    $("go").disabled = true;
-    post("/oauth/approve", { request: handle, code: code }).then(function (r) {
-      var back = r.status === 200 && r.body && safeBack(r.body.redirect);
-      if (back) {
-        leave(back);
-        return;
-      }
-      var msg = (r.body && r.body.message) || "That didn't work. Start again from your assistant.";
-      var error = r.body && r.body.error;
-      if (error === "wrong_code") {
+  // Both typed ways in work alike: send it once, leave on success, and let only a mistyped
+  // value be tried again. `field` is what the server is told it is.
+  function typed(form, input, errId, button, field, empty, retry) {
+    $(form).addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var value = $(input).value.trim();
+      var err = $(errId);
+      function complain(msg) {
         err.textContent = msg;
         err.hidden = false;
-        $("go").disabled = false;
-        $("code").select();
-        return;
+        $(button).disabled = false;
       }
-      end(msg);
-    }, function () {
-      err.textContent = "Axon couldn't be reached. Check your connection and try again.";
-      err.hidden = false;
-      $("go").disabled = false;
+      err.hidden = true;
+      if (!value) { complain(empty); return; }
+      $(button).disabled = true;
+      var body = { request: handle };
+      body[field] = value;
+      post("/oauth/approve", body).then(function (r) {
+        var back = r.status === 200 && r.body && safeBack(r.body.redirect);
+        if (back) { leave(back); return; }
+        var msg = (r.body && r.body.message) || "That didn't work. Start again from your assistant.";
+        if (r.body && r.body.error === retry) {
+          complain(msg);
+          $(input).select();
+          return;
+        }
+        end(msg);
+      }, function () {
+        complain("Axon couldn't be reached. Check your connection and try again.");
+      });
     });
-  });
+  }
+  typed("code-form", "code", "error", "go", "code", "Type the code Axon shows you.", "wrong_code");
+  // Directory reviewers only: opens the demo account, whose data is made up, and no other.
+  typed("review-form", "password", "review-error", "review-go", "password", "Paste the demo password.", "wrong_password");
 })();

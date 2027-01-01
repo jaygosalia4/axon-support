@@ -1,6 +1,6 @@
 # Privacy Policy — Axon
 
-*Last updated: December 28, 2026*
+*Last updated: January 1, 2027*
 
 ## Overview
 
@@ -71,6 +71,7 @@ In **Profile → Connections** there is a switch: **"Connect Axon to my AI assis
 - **Turning it off** ends the key and deletes the whole copy, every request your assistant made (applied or not) and the key records, in one step. If your phone is offline at that moment, it stops sharing at once and the deletion runs the next time it reaches our backend. **Erase / Delete Account** (section 5) deletes all of it too; if that cannot reach our backend, this iPhone keeps the connection ID (in its Keychain) and completes the deletion the next time it can.
 - **If your phone stops updating it:** a connection that has not been updated from your phone for **45 days** ends by itself — the key stops working and the copy, the requests and the key records are deleted. A weekly check removes any that no assistant asked for in the meantime.
 - **Signing in from an assistant (from 2.2):** if you add Axon to an assistant that signs in (for example claude.ai), the app shows you a one-time code; typing it on Axon's sign-in page lets that assistant use your connection the same way a key does. We keep the assistant's name, when it signed in and was last used, and one-way hashes of its access, never the codes or tokens themselves. Turning the connection off ends every sign-in; so does 45 days without an update from your phone.
+- **Adding Axon from Claude's or ChatGPT's own list of connectors:** the assistant then reaches Axon through our own web address, which Vercel hosts and passes on to our backend. What the assistant asks for and what Axon answers go through Vercel encrypted on both sides of it. We store nothing there and have told it not to keep a copy; like any host it sees the network address of the caller, which is your assistant's provider.
 - We keep only a daily count of how many reads and writes each connection made (under a one-way hash of the connection ID, with no health values), to protect the service from abuse and to know how many people use the feature.
 
 ## 3b. Opt-in: Friends (from 2.3, off until you set it up)
@@ -129,7 +130,7 @@ Deletion is executed by a dedicated server-side function; it is not reversible. 
 | Service | What it receives | What it never receives |
 |---|---|---|
 | **Supabase** (supabase.com, on AWS) | Account profile, usage events (keyed by your Apple identifier when you are signed in, by the random per-install identifier when you are not), feedback (likewise), opt-in contributions, opt-in diagnostics; *(from 2.1)* while you keep it on, the copy for your AI assistant (section 3a), under its own random connection ID; *(from 2.3)* if you use Friends, your Friends name, colour and card (section 3b); *(from 2.3.2)* your permanent friend code; the network (IP) address of each request (section 2) | Health values outside the opt-ins; journal entries; your calendar; device context or a session identifier on the anonymous usage records |
-| **Vercel** (vercel.com) *(from 2.3.2)* | Only when someone opens a friend link in a browser: the request for the page (IP address and the link, which includes the friend code) | Anything from the app; any health value |
+| **Vercel** (vercel.com) *(from 2.3.2)* | When someone opens a friend link in a browser: the request for the page (IP address and the link, which includes the friend code). If you add Axon to an assistant from its own list of connectors: what the assistant asks for and what Axon answers, in passing only (section 3a) | Anything from the app itself; any health value outside an AI connection made that way |
 | **PostHog** (posthog.com, US Cloud) | Usage events + device context, the network (IP) address and the approximate place it points to (section 2) — keyed by an anonymous per-device identifier until you sign in, by your Apple sign-in identifier after | Any health value; your email or name; journal entries |
 | **Apple iCloud** (icloud.com) | Our encrypted safety copies of the database (section 5) | The key that opens them |
 
@@ -147,7 +148,7 @@ We may update this policy periodically; material changes will be reflected by th
 
 For privacy questions or data deletion requests:
 
-**Email:** support@axon-app.com
+**Email:** support@fyna.in
 **GitHub:** https://github.com/jaygosalia4/Axon-Vital-Score
 
 ---

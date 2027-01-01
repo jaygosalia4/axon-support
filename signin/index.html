@@ -33,12 +33,22 @@
 </div>
 <details id="code-way">
 <summary>Use a code instead</summary>
-<p class="muted">In Axon: <strong>Your AI → Claude</strong>. Type the code it shows. It works once, for 10 minutes.</p>
+<p class="muted">In Axon: <strong>Your AI → Claude</strong>. Type the code it shows<span id="any-ai" hidden>; it works for <span id="any-ai-name"></span> too</span>. It works once, for 10 minutes.</p>
 <form id="code-form" novalidate>
 <label for="code">Sign-in code</label>
 <input id="code" name="code" type="text" inputmode="text" autocomplete="one-time-code" autocapitalize="characters" autocorrect="off" spellcheck="false" maxlength="12" placeholder="K7QF-M2XD" required>
 <p id="error" class="error" role="alert" hidden></p>
 <button id="go" class="btn" type="submit">Sign in</button>
+</form>
+</details>
+<details id="review-way">
+<summary>Reviewing Axon for a directory?</summary>
+<p class="muted">Paste the demo password from the review notes. It opens a demo account with made-up data, so you don't need an iPhone.</p>
+<form id="review-form" novalidate>
+<label for="password">Demo password</label>
+<input id="password" name="password" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="80" required>
+<p id="review-error" class="error" role="alert" hidden></p>
+<button id="review-go" class="btn" type="submit">Sign in to the demo</button>
 </form>
 </details>
 <p class="muted small">Signing in lets this assistant use your Axon connection until you turn the connection off in Axon. It doesn't change your key.</p>
