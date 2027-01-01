@@ -1,6 +1,6 @@
 # Privacy Policy — Axon
 
-*Last updated: December 31, 2026*
+*Last updated: January 1, 2027*
 
 ## Overview
 
@@ -148,7 +148,7 @@ We may update this policy periodically; material changes will be reflected by th
 
 For privacy questions or data deletion requests:
 
-**Email:** support@axon-app.com
+**Email:** support@fyna.in
 **GitHub:** https://github.com/jaygosalia4/Axon-Vital-Score
 
 ---
